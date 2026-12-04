@@ -1,0 +1,25 @@
+# The public API baseline is compared byte-for-byte against freshly generated output, and
+# `cargo public-api` always emits LF. Without this, git checks the file out with CRLF on
+# Windows and every one of its 5000+ lines "differs", so the comparison would fail on Windows
+# and pass on Linux, which is the worst kind of gate: one whose verdict depends on who ran it. Pinning the file to LF makes the comparison mean the same thing everywhere.
+api/public-api.txt text eol=lf
+
+# Same reasoning for shell scripts: a CR would reach `bash` as part of the command and fail in
+# ways the error message does not explain.
+*.sh text eol=lf
+
+# Rust sources, and the documents and scripts the gates read, are pinned to LF for the same
+# reason as the two entries above: several checks in `tests/docs_are_current.rs` locate a
+# file's test module by looking for the attribute and `mod` on consecutive lines. A CRLF
+# checkout puts a carriage return between them, the cut silently finds nothing, and the whole
+# file, test fixtures included, is scanned as shipping code. On a Windows clone that made
+# the ceiling gate fail on a tree byte-identical to the one where it passed.
+#
+# The gates were also made independent of this (see `shipping_half`), because a gate should
+# not need an attribute file to be correct. This entry is the other half: it stops every other
+# line-oriented reader in the repository from having to be careful, and it keeps a diff
+# meaning the same thing on every machine.
+*.rs   text eol=lf
+*.md   text eol=lf
+*.py   text eol=lf
+*.toml text eol=lf

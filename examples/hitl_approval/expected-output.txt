@@ -1,0 +1,11 @@
+PAUSED before ["apply"] for human review.
+proposed change: scale the web tier from 3 to 10 replicas
+human approves.
+applied = true
+
+-- act 2: the agentic loop --
+SUSPENDED before `issue_refund` with {"amount":500}
+effects so far: 0 (nothing has run)
+human approves.
+conclusion: refund issued
+effects after approval: 1

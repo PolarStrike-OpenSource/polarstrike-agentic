@@ -1,0 +1,13 @@
+--- workflow events ---
+SuperStepStarted { super_step: 0, nodes: ["make"] }
+NodeFinished { node: "make", duration_ms: 0 }
+SuperStepStarted { super_step: 1, nodes: ["critique"] }
+NodeFinished { node: "critique", duration_ms: 0 }
+SuperStepStarted { super_step: 2, nodes: ["make"] }
+NodeFinished { node: "make", duration_ms: 0 }
+SuperStepStarted { super_step: 3, nodes: ["critique"] }
+NodeFinished { node: "critique", duration_ms: 0 }
+Finished
+
+approved after 2 revision(s):
+Sentence 1. Sentence 2.

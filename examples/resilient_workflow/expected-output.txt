@@ -1,0 +1,39 @@
+=== overnight invoicing batch (node bodies print as they execute) ===
+  [fetch_rates]  attempt 1: FX service answered 503
+  [fetch_rates]  attempt 2: FX service answered 503
+  [fetch_rates]  attempt 3: served USD->EUR 0.9241
+  [risk_feed]    primary vendor: connection refused
+  [risk_feed]    mirror vendor: served 412 indicators
+  [score_book]   (child) load_accounts: 3 due
+  [score_book]   (child) score_accounts: 3 scored
+
+=== outcome ===
+  FINISHED, rate 0.9241, feed `vendor-mirror`, 3 scored
+  parent `accounts` is still [], a merge folds
+  back ONE update, and this one folds the count.
+
+=== audit trail: every record persisted before the next node ran ===
+  #1 step 0 [Ran] (run)      fetch_rates <N>ms  node `fetch_rates` ran
+  #2 step 1 [Ran] (run)      risk_feed <N>ms  node `risk_feed` ran
+  #1 step 0 [Ran] score_book load_accounts <N>ms  node `load_accounts` ran
+  #2 step 1 [Ran] score_book score_accounts <N>ms  node `score_accounts` ran
+  #3 step 2 [Note] score_book __graph__           -  graph finished at super-step 2
+  #3 step 2 [Ran] (run)      score_book <N>ms  node `score_book` ran
+  #4 step 3 [Note] (run)      __graph__           -  graph finished at super-step 3
+
+=== what that trail does and does not say ===
+`fetch_rates` has ONE `Ran` record, and its duration (<N>ms) is the whole retried
+call: three attempts plus the backoff between them. The per-attempt detail belongs
+to the node body, which is why the body printed it above.
+`risk_feed` has ONE `Ran` record under its own name. A served fallback is not
+distinguished in the records, so the state carries which vendor answered.
+`score_book` has ONE `Ran` record, and the child graph it drove has its own rows
+beside it under scope `score_book`. A subgraph inherits the run's recorder, so a
+nested workflow is auditable without being wired up twice - miss that wiring and
+nothing fails, the composition simply leaves no trace.
+Read the numbering: the child restarts at #1, because `seq` is unique per GRAPH
+and not per run. `(run, scope, seq)` is what identifies a row.
+
+Proven: two <N> from the rate service and a dead primary vendor, and the batch
+still finished, the failures paid for inside the two nodes that declared a policy
+for them, and every node that ran left a durable record.

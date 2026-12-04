@@ -1,0 +1,22 @@
+# Build output, regenerable, never committed.
+/target/
+**/*.rs.bk
+
+# Coverage artifacts (`cargo llvm-cov`).
+/lcov.info
+/coverage/
+
+# Scratch logs from local runs.
+*.log
+*.out
+*.err
+*.stackdump
+
+# Python bytecode from the scripts in `scripts/`.
+__pycache__/
+*.pyc
+
+# Editor/OS noise.
+.DS_Store
+.idea/
+.vscode/

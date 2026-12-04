@@ -1,0 +1,24 @@
+== ingest: two realms, one shared index ==
+  acme    support-policy.md  3 passage(s)
+  globex  support-policy.md  2 passage(s)
+  a passage id IS the citation: acme/support-policy.md#chars=0-116
+
+== run: realm `acme` asks about the refund window ==
+  answer      : Your refund window is 30 days from the invoice date; extending it needs written approval from the account owner (support-policy.md).
+  cost        : 2 model round(s), 1 retrieval(s)
+  citation    : acme/support-policy.md chars [0, 116)
+                "Acme Robotics support policy. Refunds are accepted within 30 days of the invoice date, no questions asked. A refund"
+                offsets reproduce the indexed passage: true
+  citation    : acme/support-policy.md chars [96, 215)
+                "ons asked. A refund window extension requires written approval from the account owner. Priority support answers within"
+                offsets reproduce the indexed passage: true
+  isolation   : globex markers in acme's audit trail: none
+
+== the boundary, checked without a model in the loop ==
+  caller acme         : 2 passage(s) from [acme]
+  caller globex       : 2 passage(s) from [globex]
+  run with no realm   : REFUSED, this retrieval tool is realm-scoped but the run carries no realm
+  index cannot filter : REFUSED, retriever failure: filtering unsupported by this retriever
+  same tool UNSCOPED  : 4 passage(s) from [acme, globex]   <- what .scoped_by_realm() overrides
+
+Proven: the realm filter came from the run's Caller and never from model-written input, each retrieved passage cites the character range it was cut from, and both fail-closed paths, no realm, no filtering, refuse instead of answering unfiltered.

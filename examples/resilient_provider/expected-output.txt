@@ -1,0 +1,32 @@
+run 1, cold cache, ceilings of 20000 tokens / $0.100000
+  outcome        : finished, A-1001 shipped with polar-post; A-1002 is still packing.
+  served by      : secondary-region/triage-pro
+  spent tokens   : 6100 prompt + 340 completion = 6440   <- what the ceilings gate
+  cached tokens  : 0                              <- reported, never gated
+  observed       : 6440   (spent + cached: the figure for capacity planning)
+  cost           : $0.023400
+  wall clock     : <N>ms
+
+run 2, SAME ticket, warm cache, ceilings of 3000 tokens / $0.005000, too small to have paid for run 1
+  outcome        : finished, A-1001 shipped with polar-post; A-1002 is still packing.
+  served by      : secondary-region/triage-pro
+  spent tokens   : 0 prompt + 0 completion = 0   <- what the ceilings gate
+  cached tokens  : 6440                              <- reported, never gated
+  observed       : 6440   (spent + cached: the figure for capacity planning)
+  cost           : $0.000000
+  wall clock     : <N>ms
+
+transport ledger, both runs, one shared stack
+  primary-region     4 wire call(s), 0 served   HTTP 503 every time; its own retry budget went first, then failover moved on
+  secondary-region   4 wire call(s), 3 served   1 transient reset(s) absorbed by retry, which the run never saw
+  run 2 added 0 wire call(s) across both endpoints, and skipped the <N>ms spacing wait the cache sits in front of
+
+attribution survives every layer
+  the `served by` lines above come from ChatReply::provider / ChatReply::model, so they name the endpoint that answered, never the cache, the spacing gate, the retry budget or the failover chain wrapped around it
+  run 2's replies came from the cache and carry the ORIGINAL call's attribution unchanged, so a replayed run cannot claim to have called something it did not
+
+why cached tokens are reported but NOT gated
+  run 2 spent 0 token(s) against its 3000-token ceiling while observing 6440.
+  The ceiling gates the first figure. Gate the second instead and this replay reaches 3700 tokens by the end of its second round, past the 3000 ceiling, and stops before it can answer: a run halted by spend that never happened, which would leave the cache buying latency and nothing else.
+
+proven: the ledger above is the evidence, not the prose, a downed region and a transient reset reached the run as latency and nothing more, the replay's added wire calls are counted rather than claimed, and its tokens landed outside every total the ceilings check.

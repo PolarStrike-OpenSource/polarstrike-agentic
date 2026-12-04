@@ -1,0 +1,10 @@
+run started; the model is not answering.
+supervisor: stop this run.
+session stopped: Stopped { reason: Cancelled }
+is this a budget the run exhausted? false
+
+--- the trail a reviewer opens ---
+  seq 1  Turn abandoned  The pending model round was abandoned: its provider call was dropped without a reply, so nothing entered the transcript and this session did not count the round. Whether the endpoint generated -- and billed -- before the drop is not knowable from here, so reconcile spend against the provider, not against this trail.
+  seq 2  Session stopped  given up by its driver
+
+Proven: the run stopped immediately, and the trail says a person stopped it rather than simply ending. Without the last record, a cancelled run and a crashed process read the same.

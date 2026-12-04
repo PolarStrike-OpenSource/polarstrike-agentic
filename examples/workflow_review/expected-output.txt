@@ -1,0 +1,58 @@
+=== review pack: payments on-call runbook ===
+entry node    : triage
+approval gates: ["restart_service"]  (the run pauses BEFORE these)
+topology      :
+  log_only         -> __end__
+  restart_service  -> __end__
+  triage           -> ?   conditional: target picked from state at run time
+  (__end__ is the reserved end-of-path target)
+
+--- Mermaid (paste into the pull request; it renders inline) ---
+flowchart TD
+    %% hexagon = interrupt-before gate: the run pauses for a human first
+    %% dashed edge into ? = conditional: targets picked from state at run time
+    n0["log_only"]
+    n1{{"restart_service"}}
+    n2["triage"]
+    finish((END))
+    start((start)) --> n2
+    n0 --> finish
+    n1 --> finish
+    n2 -.-> c2{"?"}
+
+--- Graphviz DOT (`dot -Tsvg runbook.dot`) ---
+digraph {
+    rankdir=TB;
+    // hexagon = interrupt-before gate: the run pauses for a human first
+    // dashed edge into "?" = conditional: targets picked from state at run time
+    start [shape=point];
+    n0 [label="log_only", shape=box];
+    n1 [label="restart_service", shape=hexagon];
+    n2 [label="triage", shape=box];
+    c2 [label="?", shape=diamond];
+    finish [label="END", shape=doublecircle];
+    start -> n2;
+    n0 -> finish;
+    n1 -> finish;
+    n2 -> c2 [style=dashed];
+}
+
+Both renders draw `triage` reaching a `?` on a dashed edge, and neither draws a
+direction. The router reads the verdict the triage session produced, so the target is
+a run-time fact, and a diagram that picked one would be a fiction to approve. The
+gate is the hexagon: WHERE a run pauses is fixed at build time, so that one is drawn.
+
+=== run 1: the scripted model answers "restart" ===
+  PAUSED before ["restart_service"], the hexagon, reached by the dashed edge.
+  verdict RestartService; restarted so far = false
+  the checkpoint is plain serde data: persist it, collect the
+  decision, resume, that half is examples/hitl_approval.rs.
+
+=== run 2: the scripted model answers "log" ===
+  FINISHED without reaching the gate, verdict LogOnly, restarted = false
+  note filed: filed a low-priority ticket
+
+Proven: the exported shape is the shape that ran. The gate paused run 1 before
+`restart_service`, and the single conditional edge landed on a different node in each
+run, so an export that drew a direction would have shown a reviewer something that
+is only true half the time.

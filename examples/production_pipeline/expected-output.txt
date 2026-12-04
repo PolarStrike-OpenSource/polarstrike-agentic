@@ -1,0 +1,63 @@
+== §1. tools: the platform offers 4, admitted onto two belts ==
+   the model may reach : ["sre__recent_deploys", "sre__service_health"]
+   the pipeline may    : ["sre__roll_back_deploy", "sre__service_health"]
+   `sre__drain_cluster` was offered and is on neither list.
+
+== §4-5. process #1: triage, then pause for a human ==
+   triage said: sev2, roll back deploy 2f9c1a
+   PAUSED before ["remediate"]; nothing has changed the world yet.
+   applied = false (the effectful node has not run)
+   checkpointed to <N> bytes of JSON (stand-in for disk)
+   the preferred region was touched 2 time(s) and served 0 of them
+
+== §6-7. process #2: a different worker resumes from those bytes ==
+   restored an incident that already knows: triage: sev2, roll back deploy 2f9c1a (3 rounds, 2 tool calls)
+  [postmortem] narrative was <N> chars; the window dropped 3 message(s) / <N> chars
+   applied      : true
+   healthy after: true
+   postmortem   : Deploy 2f9c1a pushed checkout p99 to <N> and errors to 7.4%, breaching SLO within 12 minutes. Rolling it back on approval returned p99 to <N>ms.
+   pipeline bill: $0.0411 across both model runs
+
+== §8. what an OTel collector would have received ==
+   chat        provider=us-east-1 request=sre-pro response=sre-pro in=2100 out=90
+   chat        provider=us-east-1 request=sre-pro response=sre-pro in=2800 out=110
+   chat        provider=us-east-1 request=sre-pro response=sre-pro in=3400 out=140
+   execute_tool name=sre__recent_deploys      result=ok
+   execute_tool name=sre__service_health      result=ok
+   execute_tool name=sre__roll_back_deploy    result=ok
+   execute_tool name=sre__roll_back_deploy    result=denied
+   execute_tool name=sre__service_health      result=ok
+   4 chat span(s), 5 tool span(s), 1 workflow span(s), and no prompt or completion text on any of them.
+   Two of those tool spans came from graph nodes calling `dispatch` directly, with no
+   model involved, the span belongs to the dispatch, not to the run. And the refused
+   repeat is `denied`, not `error`: an operator alerting on excessive agency filters on
+   exactly that, and folding it into ordinary failures would bury the signal.
+
+== §9. two audit trails, because they answer different questions ==
+   #1  [Invoke] Tool: sre__recent_deploys                us-east-1/sre-pro
+   #2  [Invoke] Tool: sre__service_health                us-east-1/sre-pro
+   #3  [Finish] Finished                                 us-east-1/sre-pro
+   #1  [Finish] Finished                                 us-east-1/sre-pro
+   (4 step records, what the MODEL did, and which endpoint decided it. The seq
+    restarts because each is its own session: `triage` and `postmortem` are two runs,
+    and a step sequence numbers a run, not an incident.)
+
+   #1 step 0 [Ran] triage <N>ms  node `triage` ran
+   #2 step 1 [Interrupted] __graph__          -  paused for human before: remediate
+   #3 step 1 [Note] __graph__          -  resumed from interrupt before: remediate
+   #4 step 1 [Ran] remediate <N>ms  node `remediate` ran
+   #5 step 2 [Ran] verify <N>ms  node `verify` ran
+   #6 step 3 [Ran] postmortem <N>ms  node `postmortem` ran
+   #7 step 4 [Note] __graph__          -  graph finished at super-step 4
+   (7 node records, what the WORKFLOW did, across BOTH processes, because the
+    recorder is the consumer's and outlived the session that was checkpointed.)
+
+== §10. NEGATIVE CONTROL: the same bytes, approval withheld ==
+   the pipeline did not apply anything: Failed { error: NodeFailed { node: "remediate", message: "refused: reached the effectful step without an approval" }, .. }
+
+== §11. the cache, on the same request twice ==
+   two identical requests, 1 wire call(s); both replies identical: true
+
+   rollbacks the platform actually performed: 1
+
+Proven: an incident triaged by a model against tools it does not own, with the preferred region down for the entire run and the run never seeing it; paused before the one step that changes anything and resumed in another process from <N> bytes; rolled back exactly once despite an immediate repeat; verified; written up; and the same bytes with the approval withheld changed nothing at all.

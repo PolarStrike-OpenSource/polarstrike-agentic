@@ -1,0 +1,37 @@
+# Dependency updates.
+#
+# `cargo deny` and `cargo audit` fail when a dependency is KNOWN to be bad at the moment they
+# run. Neither proposes a fix, and neither says anything on the ordinary day when a dependency
+# has simply moved on, so the first sign of drift is usually an advisory landing against a
+# version that was already several releases behind.
+#
+# So this opens the pull request, and the checks in CONTRIBUTING.md decide whether it is safe:
+# an update that breaks the wire, the public surface, or a guarantee fails them exactly as a
+# person's change would. Nothing runs those checks automatically, so run them on the update's
+# branch before merging it. An update whose checks have not run is an unreviewed update.
+#
+# Grouped rather than one pull request per crate: the point is a reviewable diff of the
+# dependency graph. Security updates are separate, because they should not wait behind a
+# routine patch bump.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      routine:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: "deps"

@@ -1,0 +1,41 @@
+support desk, one ticket
+  configured model : desk-mini
+  cost ceiling     : $0.500000
+  token ceiling    : 120000
+  pricing declared : yes  (an undeclared table is FREE, and a cost ceiling over free pricing never fires)
+
+pricing table, micro-currency per 1,000 tokens, prompt / completion
+  desk-mini                   150 / 600    
+  desk-pro                  15000 / 75000  
+  (table default)           30000 / 150000   <- what ANY model not named above bills at
+
+what the gateway actually served
+  round 1  desk-gateway/desk-mini                4000 +  300 tok     $0.000780   running $0.000780
+  round 2  desk-gateway/desk-pro                 9000 +  700 tok     $0.187500   running $0.188280
+  round 3  desk-gateway/desk-pro-2026-preview   10000 +  300 tok     $0.345000   running $0.533280  <- in no price list: billed at the table DEFAULT
+
+outcome
+  stopped        : cost budget exhausted
+  no conclusion  : the run stopped honestly rather than inventing one, the caller decides the fallback
+  ceiling        : $0.500000
+  accrued        : $0.533280   (the session's own figure; the ledger above recomposes it from the same PricingTable and lands on $0.533280)
+  overshoot      : $0.033280   the ceiling gates the NEXT call, it cannot un-bill a reply that already arrived
+  tokens         : 24300 of 120000, the token ceiling was nowhere near firing, so nothing but the COST ceiling saw the price change
+
+why cost is billed by the SERVED model, not the configured one
+  billed at `desk-mini` for every round : $0.004230
+  billed by the model each reply reported       : $0.533280   (126x more)
+  the first figure is what a fallback-blind budget would have believed
+
+an unpriced model fails CLOSED, not to zero
+  rate_for("desk-pro-2026-preview") == the table default : true
+  rate_for(None), a reply that named no model at all  : true
+
+audit trail (a silent model change is a recorded fact, not a footnote)
+  #1 [Invoke] Tool: ticket_history, Tool `ticket_history` returned.
+  #2 [Note] Model changed, Model changed: desk-gateway/desk-mini → desk-gateway/desk-pro
+  #3 [Invoke] Tool: refund_policy, Tool `refund_policy` returned.
+  #4 [Note] Model changed, Model changed: desk-gateway/desk-pro → desk-gateway/desk-pro-2026-preview
+  #5 [Note] Session stopped, cost budget exhausted
+
+proven: spend accrued at the rate of the model each reply reported, an unpriced model billed at the table's declared default rather than at zero, and the run stopped on `cost budget exhausted`, the overshoot printed above is the one round that was already in flight.

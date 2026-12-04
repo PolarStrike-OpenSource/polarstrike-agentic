@@ -1,0 +1,69 @@
+# cargo-deny: the supply-chain gate.
+#
+# The crate's premise is a small, auditable dependency surface. That claim is only worth
+# anything if something checks it, so this file is part of the gate in CONTRIBUTING.md
+# (`cargo deny check`) rather than kept as documentation.
+#
+# Run locally: `cargo deny check`
+
+[graph]
+# Check every target the crate realistically ships on, not just the host.
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-unknown-linux-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "aarch64-apple-darwin" },
+]
+all-features = true
+
+[advisories]
+# Any advisory affecting the locked graph fails the build. No severity threshold: a
+# framework that drives autonomous action does not get to triage its own CVEs by feel.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licenses only. The crate is dual MIT/Apache-2.0 and must stay embeddable in
+# both open-source and proprietary consumers; a copyleft dependency would silently remove
+# that property from everyone downstream.
+#
+# This list is exactly what the locked graph actually uses, nothing speculative. An
+# allowance nobody depends on is a door left open for a licence that arrives later, and
+# `cargo deny` reports unmatched entries precisely so the list stays honest. Add one only
+# when a real dependency needs it, and say which.
+allow = [
+    "MIT",                 # 76 crates
+    "Apache-2.0",          # 56 crates
+    "Unicode-3.0",         # 19 crates, the ICU family, via idna/url
+    "ISC",                 # 5 crates, the rustls/ring stack
+    "BSD-3-Clause",        # subtle
+    "CDLA-Permissive-2.0", # webpki-roots (the Mozilla root store)
+]
+confidence-threshold = 0.93
+exceptions = []
+
+[bans]
+# A duplicate major version is usually a transitive dependency drifting; warn so it is
+# visible in review, rather than denying and blocking on somebody else's release cadence.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Nothing in this crate should ever pull a TLS stack other than rustls: the reqwest
+# dependency is deliberately `default-features = false` + `rustls-tls` so that consumers
+# never inherit an OpenSSL build requirement.
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+]
+
+[sources]
+# Only crates.io. A git dependency in a published crate is unpublishable and, in a
+# security-critical dependency, an unpinned supply-chain surface.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

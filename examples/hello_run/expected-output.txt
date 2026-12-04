@@ -1,0 +1,3 @@
+answer: Air scatters short (blue) wavelengths more than long ones (Rayleigh scattering), so the daytime sky looks blue.
+(1 model round(s))
+(1 step(s) recorded)

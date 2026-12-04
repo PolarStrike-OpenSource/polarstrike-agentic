@@ -1,0 +1,31 @@
+== the MCP server offers 3 tools ==
+   offered: order_status
+   offered: issue_refund
+   offered: delete_account
+   admitted: ["desk__issue_refund", "desk__order_status"]  (delete_account was never admitted, so it cannot be called)
+
+== the conversation ==
+
+   customer: Where is my order A-1001?
+   desk    : Order A-1001 was delivered yesterday.
+            (turn 1, 2 round(s), this turn 0.04c, conversation 0.04c)
+
+   customer: It arrived damaged. Please refund it.
+   desk    : Refunded 42.00 to your original payment method.
+            (turn 2, 2 round(s), this turn 0.90c, conversation 0.94c)
+
+   customer: I still haven't seen the money, refund it again.
+   desk    : That refund is already in progress, no second refund was issued.
+            (turn 3, 2 round(s), this turn 0.90c, conversation 1.84c)
+
+== the audit trail ==
+   #1  [Invoke] Tool: desk__order_status           desk-gateway/desk-mini
+   #2  [Finish] Finished                           desk-gateway/desk-mini
+   #1  [Invoke] Tool: desk__issue_refund           desk-gateway/desk-pro
+   #2  [Finish] Finished                           desk-gateway/desk-pro
+   #1  [Invoke] Tool: desk__issue_refund           desk-gateway/desk-pro
+   #2  [Finish] Finished                           desk-gateway/desk-pro
+
+   refunds actually issued by the server: 1
+
+Proven: the chatbot answered from tools it does not own, over three turns, carrying its own transcript. Only the two admitted tools were reachable, `delete_account` was offered by the server and never callable. The customer was refunded ONCE even though the model asked twice, because an effectful tool cannot repeat within a run. Spend accrued at the rate of whichever model the gateway actually used, and every step names the model that decided it.

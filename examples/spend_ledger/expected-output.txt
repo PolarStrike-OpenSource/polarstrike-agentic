@@ -1,0 +1,33 @@
+== the per-run ceiling every run respects ==
+  per-run budget : 50000 tokens
+  monthly budget : 30000 tokens for the whole realm
+
+run 1: finished `benign`
+        this run spent 10000 tokens, well under its 50000-token ceiling
+run 2: finished `benign`
+        this run spent 10000 tokens, well under its 50000-token ceiling
+run 3: finished `benign`
+        this run spent 10000 tokens, well under its 50000-token ceiling
+run 4: STOPPED, spend ledger denied the next model call
+        it never made a model call: the ledger refused before the first one
+
+== what the ledger saw ==
+  admit  run=triage-1  charged      0 →      0/30000 for `acme`
+  admit  run=triage-1  charged   5000 →   5000/30000 for `acme`
+  settle run=triage-1  charged   5000 →  10000/30000 for `acme`
+  admit  run=triage-2  charged      0 →  10000/30000 for `acme`
+  admit  run=triage-2  charged   5000 →  15000/30000 for `acme`
+  settle run=triage-2  charged   5000 →  20000/30000 for `acme`
+  admit  run=triage-3  charged      0 →  20000/30000 for `acme`
+  admit  run=triage-3  charged   5000 →  25000/30000 for `acme`
+  settle run=triage-3  charged   5000 →  30000/30000 for `acme`
+  admit  run=triage-4  charged      0 →  30000/30000 for `acme`
+  settle run=triage-4  charged      0 →  30000/30000 for `acme`
+
+== the audit trail says WHY the run stopped ==
+  [driver] Spend ledger denied the run, realm `acme` has spent 30000 of its 30000-token month
+
+Proven: every run finished inside its own 50000-token ceiling and reported itself within budget.
+The realm still ran out of month, because nothing in a per-run bound outlives a run, `acme` has now spent 30000 of 30000.
+The ledger is consulted BEFORE each model call, so the refused run never made one; the refusal is
+a driver note in the trail rather than a fabricated conclusion.

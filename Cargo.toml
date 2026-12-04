@@ -1,0 +1,218 @@
+[package]
+name = "polarstrike-agentic"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A security-first agentic AI framework for Rust: sans-IO reasoning sessions, provenance-typed prompts, schema-validated actions, allow-listed typed tools, hard budgets, and durable step records."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/PolarStrike-OpenSource/polarstrike-agentic"
+documentation = "https://docs.rs/polarstrike-agentic"
+homepage = "https://github.com/PolarStrike-OpenSource/polarstrike-agentic"
+readme = "README.md"
+keywords = ["ai", "llm", "agentic", "security", "framework"]
+categories = ["asynchronous", "development-tools"]
+# The published package: sources, tests, examples, docs, licenses, changelog, no
+# repository plumbing or working files. The docs ship file-by-file rather than by glob so
+# a working document dropped into docs/ can never ride into the package unnoticed; a new
+# chapter must be added here, which is the moment its publication is decided.
+include = [
+    "src/**",
+    "tests/**",
+    "examples/**",
+    # `tests/**` ships, and tests/docs_are_current.rs READS api/public-api.txt, so leaving
+    # this out made the packaged crate fail its own suite, `api/README.md` was arriving only
+    # because the bare `README.md` pattern below is depth-insensitive.
+    "api/**",
+    "docs/README.md",
+    "docs/architecture.md",
+    "docs/cookbook.md",
+    "docs/getting-started.md",
+    "docs/memory-and-context.md",
+    "docs/mental-model.md",
+    "docs/protocol.md",
+    "docs/providers.md",
+    "docs/records-and-eval.md",
+    "docs/security-model.md",
+    "docs/use-cases.md",
+    "docs/sessions.md",
+    "docs/tools.md",
+    "docs/vs-langchain.md",
+    "docs/workflows.md",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "SECURITY.md",
+    "STABILITY.md",
+    "CODE_OF_CONDUCT.md",
+    # Same reason as `api/**`: `tests/**` ships, and a test reads this one to check that
+    # every mode `scripts/prove-guarantees.py` defines is documented for a contributor.
+    # `scripts/**` ships too, so the packaged crate has the harness and now the page that
+    # says how to run it.
+    "CONTRIBUTING.md",
+    "scripts/**",
+]
+
+# docs.rs builds with every feature visible; --cfg docsrs lights up the automatic
+# per-feature annotations (doc_auto_cfg) on nightly rustdoc.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# The kernel is deliberately dependency-light and IO-free: serde for the wire shapes,
+# thiserror for typed errors. Transports, runtimes, and persistence live behind the
+# `client` feature so the core stays embeddable anywhere, including no-network eval
+# harnesses and split-execution relays.
+[features]
+default = ["client", "tls-ring"]
+# The IO ring: provider adapters, the tool registry, and the async runner.
+client = ["dep:async-trait", "dep:reqwest", "dep:rustls", "dep:tokio", "dep:futures-util"]
+# A TLS crypto provider (ring) for HTTPS, used whenever the application has not installed its
+# own. On by default so `cargo add` works out of the box. A deployment that must use a specific
+# provider, such as a FIPS-validated one, turns default features off, keeps `client`, and
+# installs its provider at startup with `rustls::crypto::CryptoProvider::install_default`.
+tls-ring = ["client", "reqwest/rustls-tls"]
+# Derived JSON Schemas for typed tool inputs (TypedTool::derived).
+schema = ["client", "dep:schemars"]
+# Structured observability events from the runner (spans + per-turn events).
+tracing = ["dep:tracing"]
+# Model Context Protocol tools. Costs no new dependency: the Streamable-HTTP transport is
+# reqwest, which the client ring already carries.
+mcp = ["client"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = { version = "0.1", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+# Only to ask whether the application installed a TLS crypto provider, so a build without
+# `tls-ring` reports a missing one as an error instead of reqwest panicking. No provider here.
+# The floor is a security floor: it is the same crate reqwest uses, so it keeps an application
+# off the releases with published advisories (RUSTSEC-2026-0285, -0346, -0348, -0349).
+rustls = { version = "0.23.46", optional = true, default-features = false, features = ["std"] }
+# `sync` for the rate limiter's `tokio::sync::Mutex`, which must be held across an await;
+# `time` for every timeout and backoff. Both are USED by library code, and until this was
+# written out only `time` was declared - `tokio::sync` existed at build time purely because
+# another dependency in the graph happened to turn it on, and Cargo unified the features.
+# That builds today and is not a promise anyone made.
+tokio = { version = "1", optional = true, features = ["sync", "time"] }
+schemars = { version = "0.8", optional = true }
+# `std` for `FutureExt::catch_unwind`, which is what turns a panicking third-party tool
+# into evidence instead of a dead host. Free in practice: this dependency is only
+# enabled by the `client` feature, which already pulls reqwest and tokio.
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["alloc", "std"] }
+tracing = { version = "0.1", optional = true }
+
+[dev-dependencies]
+# The test scaffolding stands up a real HTTP server on a real socket, so the transports
+# are exercised end to end rather than only through their pure parse helpers.
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+
+# Every example drives providers, tools, the runner or the graph - all client-ring.
+# Declaring required-features keeps `cargo test --no-default-features` an honest
+# kernel test: cargo skips these instead of failing to compile them.
+
+[[example]]
+name = "chat_history"
+required-features = ["client"]
+
+[[example]]
+name = "cost_governance"
+required-features = ["client"]
+
+[[example]]
+name = "eval_harness"
+required-features = ["client"]
+
+[[example]]
+name = "hello_run"
+required-features = ["client"]
+
+[[example]]
+name = "hitl_approval"
+required-features = ["client"]
+
+[[example]]
+name = "live_advanced"
+required-features = ["client"]
+
+[[example]]
+name = "live_validation"
+required-features = ["client"]
+
+[[example]]
+name = "mcp_chatbot"
+required-features = ["mcp"]
+
+[[example]]
+name = "mcp_tools"
+required-features = ["mcp"]
+
+[[example]]
+name = "minimal_loop"
+required-features = ["client"]
+
+[[example]]
+name = "multi_realm_rag"
+required-features = ["client"]
+
+[[example]]
+name = "cancel_a_run"
+required-features = ["client"]
+
+[[example]]
+name = "pause_and_resume"
+required-features = ["client"]
+
+[[example]]
+name = "production_pipeline"
+required-features = ["mcp", "tracing"]
+
+[[example]]
+name = "prompt_template"
+required-features = ["client"]
+
+[[example]]
+name = "rag_run"
+required-features = ["client"]
+
+[[example]]
+name = "reflection_graph"
+required-features = ["client"]
+
+[[example]]
+name = "resilient_provider"
+required-features = ["client"]
+
+[[example]]
+name = "resilient_workflow"
+required-features = ["client"]
+
+[[example]]
+name = "secrets_and_scanning"
+required-features = ["client"]
+
+[[example]]
+name = "spend_ledger"
+required-features = ["client"]
+
+[[example]]
+name = "split_relay"
+required-features = ["client"]
+
+[[example]]
+name = "streaming_offline"
+required-features = ["client"]
+
+[[example]]
+name = "structured_extraction"
+required-features = ["client"]
+
+[[example]]
+name = "supervisor"
+required-features = ["client"]
+
+[[example]]
+name = "workflow_review"
+required-features = ["client"]

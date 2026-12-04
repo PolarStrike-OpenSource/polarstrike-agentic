@@ -1,0 +1,20 @@
+--- process #1: the investigation starts ---
+  ran tool `host_timeline` in <N>ms
+  <<< the pod is evicted; the session was pending: another model call
+  checkpointed 4 message(s), 1 unpersisted step(s), <N>ms of wall clock
+  saved: <N> bytes of JSON (stand-in for disk)
+  at the pause:            rounds 1  tool calls 1  tokens 4380   spend $0.0153   tool time <N>ms
+
+--- process #2: resumed from those bytes ---
+  wall clock: <N>ms was already spent before the pause, so <N>ms of the <N>ms budget remains, the pause did not refill it
+  verdict : contain
+  why     : web-02 ran encoded PowerShell <N> after the mail link, then reached db-01 as svc-backup; db-01 shows access, no execution.
+  at the pause:            rounds 1  tool calls 1  tokens 4380   spend $0.0153   tool time <N>ms
+  after the resume:        rounds 3  tool calls 2  tokens 17350  spend $0.0599   tool time <N>ms
+  audit trail: 3 step(s) persisted by process #2, seq [1, 2, 3], seq 1 was emitted BEFORE the pause and rode in the checkpoint
+
+--- process #3: the same checkpoint, under a ceiling it has already hit ---
+  stopped honestly: token budget exhausted (ceiling was 4380 tokens)
+  rounds are still 1 and the script still holds 1 unread reply, the restarted process never called the model
+
+Proven: a session survives a process restart as <N> bytes of JSON, and the spend, the tool count, the audit records and the wall clock ride along with it, so a resumed run continues its budget instead of getting a fresh one.

@@ -1,0 +1,16 @@
+--- mission events ---
+SuperStepStarted { super_step: 0, nodes: ["supervisor"] }
+NodeFinished { node: "supervisor", duration_ms: 0 }
+SuperStepStarted { super_step: 1, nodes: ["searcher"] }
+NodeFinished { node: "searcher", duration_ms: 0 }
+SuperStepStarted { super_step: 2, nodes: ["supervisor"] }
+NodeFinished { node: "supervisor", duration_ms: 0 }
+SuperStepStarted { super_step: 3, nodes: ["writer"] }
+NodeFinished { node: "writer", duration_ms: 0 }
+SuperStepStarted { super_step: 4, nodes: ["supervisor"] }
+NodeFinished { node: "supervisor", duration_ms: 0 }
+Finished
+
+mission complete after 3 assignment(s):
+  - found 3 candidate hosts
+  - drafted the incident summary

@@ -1,0 +1,27 @@
+event: model round started
+event: token delta   "{\"action\":\"tool\",\"tool\":\"tide_table\",\"input\":{\"harbor\":\"Reykjavik\"}}"
+event: tool started  tide_table
+event: tool finished tide_table (<N>ms)
+event: model round started
+event: token delta   "{\"action\":\"conclude\",\"answer\":\"High "
+event: answer delta  "High "
+event: token delta   "tide "
+event: answer delta  "tide "
+event: token delta   "at "
+event: answer delta  "at "
+event: token delta   "Reykjavik "
+event: answer delta  "Reykjavik "
+event: token delta   "harbor "
+event: answer delta  "harbor "
+event: token delta   "is "
+event: answer delta  "is "
+event: token delta   "23:41 "
+event: answer delta  "23:41 "
+event: token delta   "tonight.\"}"
+event: answer delta  "tonight."
+event: finished
+
+what a UI rendered: High tide at Reykjavik harbor is 23:41 tonight.
+
+conclusion : High tide at Reykjavik harbor is 23:41 tonight.
+streamed   : 9 delta(s) across 2 model round(s), 1 tool call(s)

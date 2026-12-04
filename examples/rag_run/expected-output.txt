@@ -1,0 +1,2 @@
+answer: Rust frees memory deterministically through ownership and borrowing; it has no garbage collector.
+(2 model round(s), 1 tool call(s))

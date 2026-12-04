@@ -1,0 +1,20 @@
+you : My name is Freyja and I run the night shift at the observatory.
+bot : Good evening, Freyja. Noted: you run the night shift.
+
+you : Also, here is tonight's raw sensor log so you have it: DOME-SENSOR warn …
+bot : Logged. The dome drift is benign; watch the mount firmware notice.
+
+you : Remind me, who am I, and what do I run?
+bot : You are Freyja, and you run the night shift at the observatory.
+
+final transcript (6 message(s)):
+  [System] You are the observatory's night-shift assistant. Answer briefly.
+PROTOCO…
+  [User] My name is Freyja and I run the night shift at the observatory.
+  [User] [transcript compacted by the context strategy: 2 message(s), <N> chars …
+  [Assistant] {"action":"conclude","answer":"Logged. The dome drift is benign; watch t…
+  [User] Remind me, who am I, and what do I run?
+  [Assistant] {"action":"conclude","answer":"You are Freyja, and you run the night shi…
+
+pinned opening turn survived every pass : true
+window dropped the middle with a marker : true
