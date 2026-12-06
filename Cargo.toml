@@ -97,7 +97,7 @@ rustls = { version = "0.23.46", optional = true, default-features = false, featu
 # another dependency in the graph happened to turn it on, and Cargo unified the features.
 # That builds today and is not a promise anyone made.
 tokio = { version = "1", optional = true, features = ["sync", "time"] }
-schemars = { version = "0.8", optional = true }
+schemars = { version = "1.2", optional = true }
 # `std` for `FutureExt::catch_unwind`, which is what turns a panicking third-party tool
 # into evidence instead of a dead host. Free in practice: this dependency is only
 # enabled by the `client` feature, which already pulls reqwest and tokio.
