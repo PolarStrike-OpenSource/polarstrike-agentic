@@ -169,6 +169,10 @@ def uncovered(reuse: bool) -> dict[pathlib.Path, list[int]]:
     for line in text.splitlines():
         if line.startswith("SF:"):
             current = pathlib.Path(line[3:].strip())
+            # Macros expanded into this crate (tokio::select!, for one) are reported against the
+            # dependency's own source in the Cargo registry. Those lines are not this crate's.
+            if not current.resolve().is_relative_to(ROOT):
+                current = None
         elif line.startswith("DA:") and current is not None:
             number, count = line[3:].split(",")[:2]
             if int(count) == 0:
