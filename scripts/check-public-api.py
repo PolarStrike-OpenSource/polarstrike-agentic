@@ -23,8 +23,13 @@ Usage
     python3 scripts/check-public-api.py            # check; exit 1 on any finding
     python3 scripts/check-public-api.py --update   # rewrite the baseline after an intended change
 
-Needs a nightly toolchain (rustdoc JSON is nightly-only) and `cargo install cargo-public-api`.
+Needs the pinned nightly below (rustdoc JSON is nightly-only) and `cargo install cargo-public-api`.
 The library itself builds on stable.
+
+The nightly is pinned because each nightly may print the same API differently (a renamed `Arc`
+path, a new auto trait on every type). Against a floating `nightly` the baseline would fail on
+a day the code did not change. Moving the pin is a deliberate change: update NIGHTLY, run
+`--update`, and check the diff is formatting only.
 """
 
 from __future__ import annotations
@@ -37,11 +42,12 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "api" / "public-api.txt"
+NIGHTLY = "nightly-2026-12-11"
 
 
 def surface(*features: str) -> list[str]:
     """The simplified public surface for one feature configuration, one item per line."""
-    command = ["cargo", "+nightly", "public-api", *features, "--simplified"]
+    command = ["cargo", f"+{NIGHTLY}", "public-api", *features, "--simplified"]
     try:
         finished = subprocess.run(
             command,
@@ -58,7 +64,7 @@ def surface(*features: str) -> list[str]:
         sys.stderr.write(finished.stderr)
         sys.exit(
             f"`{' '.join(command)}` failed. It needs a nightly toolchain "
-            "(`rustup toolchain install nightly`) and `cargo install cargo-public-api`."
+            f"(`rustup toolchain install {NIGHTLY}`) and `cargo install cargo-public-api`."
         )
     lines = finished.stdout.splitlines()
     if len(lines) < 100:
