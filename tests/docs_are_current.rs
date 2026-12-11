@@ -165,21 +165,32 @@ fn every_documented_run_command_names_an_example_that_exists_with_its_features()
     );
 
     // feature -> what it turns on, so `mcp` implies `client` here as it does in cargo.
+    //
+    // This test also runs inside the packaged crate, where cargo has rewritten the manifest:
+    // tables are reordered, so `[features]` is followed by `[lib]` rather than
+    // `[dependencies]`, and any list longer than one item is spread one item per line. Both
+    // shapes are read here. A line-by-line parse found no default set in the package and
+    // failed the release verification.
     let mut implies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let features_table = manifest
-        .split_once("[features]")
-        .map(|(_, rest)| rest.split("\n[dependencies").next().unwrap_or(rest))
+        .split_once("\n[features]")
+        .map(|(_, rest)| rest.split("\n[").next().unwrap_or(rest))
         .expect("Cargo.toml declares a [features] table");
-    for line in features_table.lines() {
-        let line = line.trim();
-        if line.starts_with('#') || !line.contains('=') || !line.contains('[') {
+    let entries: String = features_table
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // A feature list holds names only, never a `]`, so each `]` closes exactly one entry.
+    for entry in entries.split(']') {
+        let Some((name, rest)) = entry.split_once('=') else {
             continue;
-        }
-        let (name, rest) = line.split_once('=').expect("checked on the line above");
-        let list: BTreeSet<String> = rest
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
+        };
+        let Some((_, items)) = rest.split_once('[') else {
+            continue;
+        };
+        let list: BTreeSet<String> = items
             .split(',')
             .filter_map(|item| {
                 let item = item.trim().trim_matches('"').trim();
