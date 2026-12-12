@@ -1,7 +1,4 @@
-//! Generic retry: transient failures retried with capped exponential backoff, over ANY
-//! provider. Complements the adapters' own transport retries (which cover only the
-//! connection) by also retrying retryable HTTP statuses, rate limits, gateway blips,
-//! overloaded upstreams.
+//! Sends a request again when a model fails for a moment.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -11,48 +8,23 @@ use async_trait::async_trait;
 use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::Message;
 
-/// HTTP statuses worth **spending a retry attempt on**: timeouts, rate limits, and the
-/// transient upstream failures, including 529, which Anthropic returns for "overloaded".
-///
-/// Public because this policy has a SECOND consumer. Every outbound call an autonomous run
-/// depends on needs the same answer to "is this worth trying again", the LLM endpoint and the
-/// SIEM the investigation queries alike. A connector that hand-rolls its own list drifts from
-/// this one, and the drift shows up as an investigation concluding on evidence it never managed
-/// to fetch. One *spending* policy, every outbound wire, which is not the same list as the
-/// classifier below.
-///
-/// # Narrower than [`provider::is_retryable_status`](crate::provider::is_retryable_status)
-///
-/// The crate has two status policies and they are deliberately different, a distinction that
-/// was accidental until it was measured, so it is written down here rather than left to be
-/// rediscovered. `provider::is_retryable_status` answers a **classification** question ("could
-/// this plausibly succeed later?") and backs
-/// [`ProviderError::is_retryable`](crate::provider::ProviderError::is_retryable); it treats
-/// every 5xx as transient. This list answers a **spending** question ("is an attempt worth the
-/// budget?") and is what [`RetryProvider`] consults.
-///
-/// They diverge on the permanent 5xx: 501 Not Implemented and 505 HTTP Version Not Supported
-/// will answer identically forever, so retrying them burns a run's budget for nothing, and on
-/// 409 Conflict, which the classifier admits but which a blind repeat cannot resolve. Anything
-/// this list omits still reports `is_retryable() == true`, so a consumer implementing its own
-/// backoff can make its own choice.
+/// The HTTP statuses that are worth another try: 408, 429, 500, 502, 503, 504 and 529. Use the
+/// same list for your own calls to other services.
 pub const RETRYABLE_STATUSES: [u16; 7] = [408, 429, 500, 502, 503, 504, 529];
 
-/// Whether an HTTP status is worth a retry, by the policy above.
+/// Returns `true` if a status is in [`RETRYABLE_STATUSES`].
 ///
-/// **Not** the same predicate as
-/// [`provider::is_retryable_status`](crate::provider::is_retryable_status), see
-/// [`RETRYABLE_STATUSES`] for why the two differ and which one applies where.
+/// The function with the same name in `provider` is broader. It also returns `true` for errors
+/// that could go away but are not worth a try.
 pub fn is_retryable_status(status: u16) -> bool {
     RETRYABLE_STATUSES.contains(&status)
 }
 
-/// Capped exponential backoff with equal jitter (half fixed, half spread) for `attempt`,
-/// counting from 0. The same curve [`RetryProvider`] uses, exposed so other transports do not
-/// invent a different one.
+/// Returns how long to wait before try number `attempt`, counted from 0. The time doubles with
+/// each try, up to 16 times `base`.
 ///
-/// `jitter` is a caller-supplied fraction in `[0, 1)`; callers with no entropy source can pass
-/// `0.5` for the deterministic midpoint.
+/// `jitter` is a number between 0 and 1 that spreads the calls, so that many clients do not
+/// return at the same moment. Use 0.5 for a fixed time.
 pub fn backoff_delay(base: Duration, attempt: u32, jitter: f64) -> Duration {
     // Saturating, not panicking. This runs on the FAILURE path, a decorator that crashes
     // while handling an error turns a retryable fault into a dead process, and it is a
@@ -108,9 +80,7 @@ fn process_seed() -> u64 {
 /// cannot wedge a call for days.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
-/// A retrying wrapper over any provider.
-///
-/// # Examples
+/// Repeats calls that failed for a moment. A wrong key or an invalid request fails at once.
 ///
 /// ```
 /// use std::time::Duration;
@@ -139,8 +109,8 @@ impl<P> std::fmt::Debug for RetryProvider<P> {
 }
 
 impl<P: Provider> RetryProvider<P> {
-    /// Wrap `inner` with the defaults: 3 retries, 500 ms base delay (doubling, capped
-    /// at 16× the base).
+    /// Wraps a provider. Up to 3 more tries, the first after about 500 milliseconds, then twice
+    /// as long each time.
     pub fn new(inner: P) -> Self {
         Self {
             inner,
@@ -150,14 +120,14 @@ impl<P: Provider> RetryProvider<P> {
         }
     }
 
-    /// Override the retry count.
+    /// Changes how many more tries there are.
     #[must_use]
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
         self
     }
 
-    /// Override the base backoff delay.
+    /// Changes how long the first wait is.
     #[must_use]
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;

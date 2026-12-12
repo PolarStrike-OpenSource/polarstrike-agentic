@@ -1,6 +1,4 @@
-//! The async graph driver: runs the node bodies the [`GraphSession`] asks for (concurrently
-//! on a fan-out), times them, streams progress events, persists the audit trail as it goes,
-//! and checkpoints on a human-in-the-loop interrupt. The session stays the authority.
+//! Runs a workflow: executes its steps, stores the record and stops at the limits.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -19,63 +17,52 @@ use super::session::{
     NodeRecord,
 };
 
-/// A graph-record persistence failure.
-///
-/// The payload is private so the message can gain structure later without a breaking
-/// change: construct with [`msg`](GraphRecorderError::msg), read through
-/// [`message`](GraphRecorderError::message) or `Display` (which adds the layer-naming
-/// prefix).
+/// An entry of the record could not be stored.
 #[derive(Debug, Error)]
 #[error("graph recorder failure: {0}")]
 pub struct GraphRecorderError(String);
 
 impl GraphRecorderError {
-    /// A failure with the given message.
+    /// Creates an error with a message.
     pub fn msg(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 
-    /// The failure message, without the `Display` prefix.
+    /// Returns the message.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.0
     }
 }
 
-/// A durable sink for [`NodeRecord`]s, the workflow analogue of
-/// [`Recorder`](crate::record::Recorder).
+/// The place where the record of a workflow is stored. Implement it over your database.
 #[async_trait]
 pub trait GraphRecorder: Send + Sync {
-    /// Persist one node record.
+    /// Stores one entry.
     ///
     /// # Errors
     ///
-    /// [`GraphRecorderError`] when the record cannot be persisted, audit-first, so the run
-    /// then fails rather than continuing unaudited.
+    /// Return a [`GraphRecorderError`] if it was not stored. The workflow then ends, because
+    /// nothing may go on without a record.
     async fn record(&self, record: &NodeRecord) -> Result<(), GraphRecorderError>;
 }
 
-/// An in-memory graph recorder: the reference implementation and test workhorse.
+/// Keeps the record in memory. Good for tests.
 ///
-/// **It grows without bound, on purpose**, the same trade as
-/// [`InMemoryRecorder`](crate::record::InMemoryRecorder), for the same reason. An audit
-/// trail that silently forgets is worse than one that grows, so nothing here evicts a record
-/// to make room, and a long-lived service sharing one holds every node of every workflow it
-/// has ever run. Write a [`GraphRecorder`] that persists, or use no recorder at all where
-/// the trail genuinely is not wanted. [`len`](Self::len) reports the growth without cloning
-/// the records, which [`records`](Self::records) does.
+/// It never forgets anything, so in a service that runs for a long time it would fill the
+/// memory.
 #[derive(Default, Debug)]
 pub struct InMemoryGraphRecorder {
     records: Mutex<Vec<NodeRecord>>,
 }
 
 impl InMemoryGraphRecorder {
-    /// An empty recorder.
+    /// Creates an empty one.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// How many records are held, without cloning them.
+    /// Returns how many entries there are.
     #[must_use]
     pub fn len(&self) -> usize {
         self.records
@@ -84,13 +71,13 @@ impl InMemoryGraphRecorder {
             .len()
     }
 
-    /// Whether nothing has been recorded yet.
+    /// Returns `true` if there are no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// A snapshot of everything recorded so far, in order. Poison-recovers.
+    /// Returns a copy of all entries in order.
     pub fn records(&self) -> Vec<NodeRecord> {
         self.records
             .lock()
@@ -110,102 +97,96 @@ impl GraphRecorder for InMemoryGraphRecorder {
     }
 }
 
-/// A graph run failure (outside the honest budget stops).
+/// Why a workflow failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GraphError {
-    /// A node body returned an error; the run fails fast.
+    /// A step failed.
     #[error("node `{node}` failed: {message}")]
     NodeFailed {
-        /// The failing node.
+        /// The name of the step.
         node: String,
-        /// Its error message.
+        /// What went wrong.
         message: String,
     },
-    /// A conditional router named a node that does not exist.
+    /// A function for the next step returned a name that does not exist.
     #[error("graph routed to unknown node `{0}`")]
     UnknownNode(String),
-    /// The driver misused the session (a framework bug if it ever happens).
+    /// The session was driven in the wrong order. With a [`GraphRunner`] this does not happen.
     #[error(transparent)]
     Session(#[from] GraphSessionError),
-    /// A node record could not be persisted.
+    /// An entry of the record could not be stored.
     #[error(transparent)]
     Recorder(#[from] GraphRecorderError),
 }
 
-/// A progress event streamed as a run happens, wire it to a console/UI for live progress.
+/// Something that happened while a workflow ran. Use it to show progress.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum GraphEvent {
-    /// A super-step began; these nodes are about to run.
+    /// A round begins. All steps in it run at the same time.
     SuperStepStarted {
-        /// The completed-super-step count at the start of this step.
+        /// How many rounds are already complete.
         super_step: u32,
-        /// The nodes about to run.
+        /// The steps of this round.
         nodes: Vec<String>,
     },
-    /// A node finished running.
+    /// A step is done.
     NodeFinished {
-        /// The node.
+        /// The name of the step.
         node: String,
         /// How long it took, in milliseconds.
         duration_ms: u64,
     },
-    /// The run paused at a human-in-the-loop interrupt.
+    /// The workflow waits for a person.
     Interrupted {
-        /// The nodes about to run once resumed.
+        /// The steps that run after the decision.
         nodes: Vec<String>,
     },
-    /// The run reached the end.
+    /// The workflow reached its end.
     Finished,
-    /// The run stopped on a budget.
+    /// The workflow reached a limit.
     Stopped {
-        /// Why.
+        /// Which limit it was.
         reason: GraphStopReason,
     },
-    /// A node failed and the run is failing fast.
+    /// A step failed, and the workflow ends.
     Failed {
-        /// The failing node.
+        /// The name of the step.
         node: String,
-        /// Its error message.
+        /// What went wrong.
         error: String,
     },
 }
 
-/// How a graph run ended.
-///
-/// **Deliberately exhaustive**, no `#[non_exhaustive]`, matching
-/// [`RunOutcome`](crate::runner::RunOutcome). Every terminal state must be handled, an
-/// `Interrupted` absorbed by a wildcard arm is a paused human-in-the-loop run silently
-/// treated as over. A new way for a graph run to end changes the sans-IO protocol and is
-/// semantically breaking regardless of any attribute; the compile error is the feature.
+/// How a workflow ended. Handle all four cases. One that waits for a person is not over.
 pub enum GraphOutcome<S: GraphState> {
-    /// The run reached the end.
+    /// It reached its end. That does not mean that every step worked, only that none of them
+    /// ended the workflow.
     Finished {
-        /// The final state.
+        /// The state at the end.
         state: S,
     },
-    /// The run stopped on a budget, an honest exhaustion the consumer handles.
+    /// It reached a limit or was cancelled.
     Stopped {
-        /// Why.
+        /// Which limit it was.
         reason: GraphStopReason,
-        /// The state at the stop.
+        /// The state with everything done so far.
         state: S,
     },
-    /// The run paused at a human-in-the-loop interrupt. Persist the checkpoint, collect the
-    /// decision, then resume with [`GraphSession::resume`] + a fresh [`GraphRunner`].
+    /// It waits for a person. Store the checkpoint and continue later with
+    /// [`GraphSession::resume`].
     Interrupted {
-        /// The nodes about to run once resumed.
+        /// The steps that run after the decision.
         nodes: Vec<String>,
-        /// The checkpoint to resume from.
+        /// The workflow as data that you can store.
         checkpoint: GraphCheckpoint<S>,
     },
-    /// The run failed outside the session's control (a node error, an unknown route, a
-    /// recorder failure). The records written so far survive.
+    /// A step failed, or the record could not be stored.
     Failed {
-        /// What failed.
+        /// What went wrong.
         error: GraphError,
-        /// The state at the failure.
+        /// The state before the step that failed.
         state: S,
     },
 }
@@ -230,7 +211,7 @@ impl<S: GraphState> fmt::Debug for GraphOutcome<S> {
     }
 }
 
-/// Drives a [`GraphSession`] to completion.
+/// Runs a workflow to its outcome.
 pub struct GraphRunner<'a> {
     recorder: Option<&'a dyn GraphRecorder>,
     caller: Option<&'a crate::tool::Caller>,
@@ -256,7 +237,7 @@ impl fmt::Debug for GraphRunner<'_> {
 }
 
 impl<'a> GraphRunner<'a> {
-    /// A runner with no recorder.
+    /// Creates a runner without a record. Add one with [`with_recorder`](Self::with_recorder).
     pub fn new() -> Self {
         Self {
             recorder: None,
@@ -266,53 +247,27 @@ impl<'a> GraphRunner<'a> {
         }
     }
 
-    /// Persist node records incrementally through `recorder`. With one attached, a
-    /// persistence failure fails the run, the audit trail is not optional.
+    /// Stores what happens. If that fails, the workflow ends.
     #[must_use]
     pub fn with_recorder(mut self, recorder: &'a dyn GraphRecorder) -> Self {
         self.recorder = Some(recorder);
         self
     }
 
-    /// Stamp every node record with the run's identity, who it acted for, and when.
+    /// Sets who the workflow acts for.
     ///
-    /// Without this a graph's trail carries no identity at all: `seq` restarts at 1 per run,
-    /// so two runs sharing a recorder interleave rows with identical numbers and nothing says
-    /// which run wrote them. `Runner` has stamped its step records for a while; this is the
-    /// same seam on the graph side, which was simply left behind.
-    ///
-    /// It is also the **join key**. A graph writes node records to a
-    /// [`GraphRecorder`] while its [`AgenticNode`](crate::graph::AgenticNode)s write their
-    /// inner steps to a [`Recorder`](crate::record::Recorder). Both carry this same identity
-    ///, a node without a caller of its own inherits it through
-    /// [`NodeContext`](crate::graph::NodeContext), subgraphs included, so "what did the
-    /// `triage` node actually do" is a join on `run_id` rather than a guess from timestamps.
-    /// Setting it on each node used to be the only way, and a node anyone missed wrote an
-    /// unattributable trail.
+    /// Every entry of the record carries the id of the run, the realm and the principal, and the
+    /// steps receive them too. Permissions are not passed on. Set them on the step that needs
+    /// them, with
+    /// [`AgenticNode::for_caller_from`](crate::graph::node::AgenticNode::for_caller_from).
     #[must_use]
     pub fn with_caller(mut self, caller: &'a crate::tool::Caller) -> Self {
         self.caller = Some(caller);
         self
     }
 
-    /// Meter the whole workflow against one [`SpendLedger`](crate::ledger::SpendLedger), the
-    /// only ceiling in the crate that outlives a single run.
-    ///
-    /// Every ceiling in [`GraphBounds`](crate::graph::GraphBounds) is per-run, so a thousand
-    /// runs each finishing inside a $5 budget spend $5,000 and every one of them honestly
-    /// reports itself within budget. A ledger is what sees the thousand.
-    ///
-    /// It could be attached only to individual
-    /// [`AgenticNode`](crate::graph::AgenticNode)s, which put a **run-level** budget at the
-    /// **node** level: a workflow's budget had to be repeated on every node that might spend,
-    /// and a node anyone forgot spent outside it without failing or warning. Attached here it
-    /// reaches every node that drives a model, including the nodes of a
-    /// [`SubgraphNode`](crate::graph::SubgraphNode), which is where a graph's spend
-    /// concentrates, and where a per-node ledger stopped.
-    ///
-    /// A node with a ledger of its own keeps it; the two are never both consulted. Give the
-    /// runner a [`with_caller`](Self::with_caller) identity as well, or the ledger keys on
-    /// each node's name and cannot tell the nodes belong to one run.
+    /// Adds a limit that covers many runs. It applies to every step that runs a model, also in
+    /// inner workflows.
     #[must_use]
     pub fn with_spend_ledger(
         mut self,
@@ -364,7 +319,7 @@ impl<'a> GraphRunner<'a> {
         Ok(())
     }
 
-    /// Drive `session` to an outcome.
+    /// Runs the workflow until it finishes, stops, waits or fails.
     pub async fn run<S>(&self, session: &mut GraphSession<'_, S>) -> GraphOutcome<S>
     where
         S: GraphState + Serialize + DeserializeOwned,
@@ -372,7 +327,7 @@ impl<'a> GraphRunner<'a> {
         self.run_streamed(session, &mut |_event| {}).await
     }
 
-    /// Drive `session` to an outcome, streaming a [`GraphEvent`] for every transition.
+    /// Does the same as [`run`](Self::run) and reports each event to `on_event`.
     pub async fn run_streamed<S>(
         &self,
         session: &mut GraphSession<'_, S>,

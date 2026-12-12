@@ -190,9 +190,8 @@ behaviour changes silently, the recorded output is what catches that.
 
 ## See also
 
-- [`docs/memory-and-context.md`](../../docs/memory-and-context.md), `EvidenceCompactor` vs
-  `TranscriptWindow` side by side, and which preservation contract fits which transcript
-  shape.
+- [Hold a conversation](../../docs/data/conversations.md), how to carry the messages
+  forward and keep them within the window of the model.
 - [`hello_run`](../hello_run/), the single-turn version, where the driver holds nothing
   between runs because there is nothing to hold.
 

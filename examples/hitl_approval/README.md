@@ -202,8 +202,8 @@ exit 0. The recorded output in `expected-output.txt` is what catches that.
 - [`pause_and_resume`](../pause_and_resume/README.md), the same checkpoint-and-resume story
   one level down, at the single-session layer, where the budget carried across the pause is
   asserted rather than printed.
-- [`docs/workflows.md`](../../docs/workflows.md), the graph model in prose: state, reducer,
-  edges, super-steps, and where interrupts sit in it.
+- [Wait for a person in a workflow](../../docs/workflows/wait-for-a-person.md) and
+  [Ask a person before an action](../../docs/tools/approvals.md), both kinds of approval in prose.
 
 ---
 

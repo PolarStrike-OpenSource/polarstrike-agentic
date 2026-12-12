@@ -1,76 +1,47 @@
-//! Chat messages, the wire shape every provider adapter speaks.
+//! The messages of a conversation, with the images and documents they can carry.
 
 use serde::{Deserialize, Serialize};
 
-/// A chat role. Serialized lowercase to match the OpenAI-compatible wire shape most
-/// providers accept, so a message list can be posted verbatim.
-///
-/// Deliberately exhaustive, no `#[non_exhaustive]`: the three roles are the wire
-/// contract every adapter speaks, and complete downstream matching is the promise. A
-/// fourth role would be a declared breaking change, never a silent addition a wildcard
-/// arm absorbs.
+/// Who wrote a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// The trusted contract: protocol, rules, and operator context.
+    /// Your instructions. The model trusts them most.
     System,
-    /// Grounding, tool results, and repair instructions fed to the model.
+    /// Questions, results of tools and requests to repair a reply.
     User,
-    /// The model's own replies (kept verbatim for the transcript).
+    /// The replies of the model.
     Assistant,
 }
 
-/// Where an attachment's bytes come from.
-///
-/// Deliberately exhaustive: the two cases have different threat models and a caller must
-/// choose between them consciously.
+/// Where the content of an attachment comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentSource {
-    /// Base64-encoded bytes, sent inline in the request.
-    ///
-    /// The safe default: nothing fetches anything, so there is no request the caller did
-    /// not make.
+    /// The content itself, encoded as Base64. Nothing is fetched, so prefer this.
     Base64(String),
-    /// A URL the **provider** fetches on your behalf.
+    /// An address from which the provider fetches the content.
     ///
-    /// Note what this delegates. The fetch happens from the provider's network, not yours,
-    /// so it bypasses whatever egress controls you put in front of this crate, including
-    /// the client you supplied with
-    /// `with_http_client`. A URL
-    /// derived from model output or from untrusted content is a request an attacker chose;
-    /// prefer [`Base64`](AttachmentSource::Base64) for anything you did not author.
+    /// The request does not come from your network, so your own rules for outgoing traffic do
+    /// not apply. Never use an address that a model or a stranger wrote.
     Url(String),
 }
 
-/// A non-text input carried alongside a message's text, an image, a document.
+/// An image or a document that goes with a message.
 ///
-/// # This is a hole in the fencing defense, and it cannot be closed
-///
-/// The crate's central protection is that untrusted content enters a prompt **fenced**:
-/// wrapped in explicit markers that tell the model the enclosed text is data, never
-/// instructions ([`Fence`](crate::content::Fence), the session's automatic tool-result
-/// fencing). A second layer, [`MarkerScanner`](crate::content::MarkerScanner), deterministically
-/// finds analyzer-addressed phrases without involving a model at all.
-///
-/// **Neither can work on an attachment.** You cannot wrap pixels in a marker, and the
-/// scanner cannot read text rendered inside an image. An instruction painted into a
-/// screenshot reaches the model having passed through none of the defenses this crate is
-/// built on, and no amount of care elsewhere changes that.
-///
-/// So: attach only what you would be willing to let write your prompt. Everything the crate
-/// *can* still enforce, the size cap, the refusal on the trusted tier below, provenance on
-/// the accompanying text, is enforced, and none of it substitutes for that judgement.
+/// It cannot be put inside a fence and cannot be scanned. Text in an image can contain
+/// instructions for the model, and nothing in this crate will notice. Give a run that reads
+/// attachments from strangers no tools that change something.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
-    /// The IANA media type, e.g. `image/png`, `image/jpeg`, `application/pdf`.
+    /// The type of the content, such as `image/png` or `application/pdf`.
     pub media_type: String,
-    /// Where the bytes come from.
+    /// Where the content comes from.
     pub source: AttachmentSource,
 }
 
 impl Attachment {
-    /// An attachment carrying base64-encoded bytes inline.
+    /// Creates an attachment from content that is encoded as Base64.
     pub fn base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
         Self {
             media_type: media_type.into(),
@@ -78,8 +49,7 @@ impl Attachment {
         }
     }
 
-    /// An attachment the **provider** fetches from `url`, read
-    /// [`AttachmentSource::Url`] before using it.
+    /// Creates an attachment that the provider fetches. Read [`AttachmentSource::Url`] first.
     pub fn url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             media_type: media_type.into(),
@@ -87,7 +57,7 @@ impl Attachment {
         }
     }
 
-    /// The base64 payload, when this attachment carries its bytes inline.
+    /// Returns the encoded content. It is `None` for an address.
     #[must_use]
     pub fn inline_data(&self) -> Option<&str> {
         match &self.source {
@@ -96,11 +66,8 @@ impl Attachment {
         }
     }
 
-    /// Roughly how many bytes this attachment adds to a request.
-    ///
-    /// For inline data this is the encoded length, which is what actually crosses the wire
-    ///, not the decoded size, because the request carries the encoding. A URL costs only
-    /// its own length here; what the provider fetches is not ours to measure.
+    /// Returns about how many bytes the attachment adds to a request. For an address this is
+    /// only the length of the address.
     #[must_use]
     pub fn wire_len(&self) -> usize {
         match &self.source {
@@ -110,14 +77,8 @@ impl Attachment {
     }
 }
 
-/// One transcript message.
-///
-/// `#[non_exhaustive]`: this type grew once (attachments) and the wire it models keeps
-/// growing, so construction goes through [`system`](Message::system),
-/// [`user`](Message::user), [`assistant`](Message::assistant) and the `with_*` chain,
-/// which means the next field costs consumers nothing.
-///
-/// # Examples
+/// One message of a conversation. Create it with [`system`](Self::system), [`user`](Self::user)
+/// or [`assistant`](Self::assistant).
 ///
 /// ```
 /// use polarstrike_agentic::message::{Message, Role};
@@ -133,39 +94,27 @@ impl Attachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Message {
-    /// Who authored this message.
+    /// Who wrote it.
     pub role: Role,
-    /// The message text.
+    /// The text.
     pub content: String,
-    /// Non-text inputs carried with this message, see [`Attachment`], which explains why
-    /// these pass through none of the crate's content defenses.
-    ///
-    /// Skipped entirely when empty, so a text-only message serializes to exactly the two
-    /// keys it always did and every stored transcript round-trips byte-identically.
+    /// The images and documents that go with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
 }
 
 impl Message {
-    /// Carry an [`Attachment`] with this message.
+    /// Adds an image or a document.
     ///
-    /// Read [`Attachment`] first: an attachment is invisible to fencing and to the marker
-    /// scanner, so it reaches the model having passed through none of the crate's content
-    /// defenses.
-    ///
-    /// Attaching to a [`Role::System`] message is accepted here and **refused at the
-    /// wire**. The system role is the one tier the crate treats as fully trusted, and an
-    /// image is by definition content the crate cannot inspect; letting the two meet would
-    /// put unscannable material into the trusted tier. The refusal is at the adapter rather
-    /// than here so that a transcript loaded from storage still deserializes and can be
-    /// inspected, rather than failing to parse at all.
+    /// Add it to a message of the user. Providers of this crate refuse attachments in a system
+    /// message, because nothing that cannot be checked belongs there.
     #[must_use]
     pub fn with_attachment(mut self, attachment: Attachment) -> Self {
         self.attachments.push(attachment);
         self
     }
 
-    /// A system-role message.
+    /// Creates a message with your instructions.
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: Role::System,
@@ -174,7 +123,7 @@ impl Message {
         }
     }
 
-    /// A user-role message.
+    /// Creates a message of the user.
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: Role::User,
@@ -183,7 +132,7 @@ impl Message {
         }
     }
 
-    /// An assistant-role message.
+    /// Creates a message of the model, for example to continue an earlier conversation.
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: Role::Assistant,

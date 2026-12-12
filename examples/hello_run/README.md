@@ -154,8 +154,8 @@ behaviour changes silently, the recorded output is what catches that.
 
 - [`minimal_loop`](../minimal_loop/), the same loop with the pieces visible: an explicit
   `FinishSpec`, a real tool, and the hand-written session/runner assembly this builder wraps.
-- [`docs/getting-started.md`](../../docs/getting-started.md), this run in prose, followed by
-  the step up to a typed conclusion and to driving the session yourself.
+- [Quickstart](../../docs/get-started/quickstart.md), this run in prose, followed by a tool
+  and a typed conclusion.
 
 ---
 

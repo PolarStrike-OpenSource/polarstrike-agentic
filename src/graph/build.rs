@@ -1,4 +1,4 @@
-//! Building and validating a graph: nodes, edges, and the entry point.
+//! Builds a workflow: its steps, the connections between them, and the place where it begins.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -8,21 +8,17 @@ use thiserror::Error;
 use super::GraphState;
 use super::node::Node;
 
-/// The reserved target name that ends a path. An edge to `END` (or a conditional router
-/// returning it) finishes that branch; when the whole frontier reaches `END`, the graph
-/// finishes.
+/// The name that ends a path. Connect a step to it when nothing comes after.
 pub const END: &str = "__end__";
 
-/// A conditional-edge router: picks the next node name(s) from the current state.
+/// A function that reads the state and returns the names of the next steps.
 pub type Router<S> = Box<dyn Fn(&S) -> Vec<String> + Send + Sync>;
 
-/// A node's outgoing control flow.
+/// Where the workflow goes after a step.
 pub enum Branch<S: GraphState> {
-    /// Go to these nodes next. One name = a plain edge; several = a fan-out that runs them
-    /// concurrently. `END` among them ends that path.
+    /// To these steps. Several names run at the same time.
     To(Vec<String>),
-    /// A router that picks the next node(s) from the current state, the conditional edge.
-    /// Returning an empty vec is treated as `END` for that path; returning `END` ends it.
+    /// To the steps that the function returns. An empty list ends the path.
     Cond(Router<S>),
 }
 
@@ -35,18 +31,12 @@ impl<S: GraphState> std::fmt::Debug for Branch<S> {
     }
 }
 
-/// The statically knowable shape of one node's outgoing control flow, what
-/// [`Graph::topology`] reports. A router's targets depend on state, so
-/// [`Conditional`](EdgeShape::Conditional) deliberately lists none: the exported shape
-/// never fabricates a decision a run has not made.
-///
-/// **Deliberately exhaustive**, no `#[non_exhaustive]`. A new kind of edge changes what a
-/// reviewer must approve; the compile error in every consumer is the notification wanted.
+/// The connection after a step, as [`Graph::topology`] shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeShape {
-    /// Static targets, sorted and deduplicated; may include [`END`].
+    /// It always goes to these steps.
     Static(Vec<String>),
-    /// A conditional router picks the target(s) from the state at run time.
+    /// The state decides during the run, so no names can be shown.
     Conditional,
 }
 
@@ -62,10 +52,8 @@ fn dot_escape(name: &str) -> String {
     name.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// A compiled, validated workflow graph. Build one with [`Graph::builder`]. The graph is the
-/// *code* (nodes + edges); a run's *data* (state + position) lives in the
-/// [`GraphSession`](crate::graph::GraphSession) and its checkpoints, so the same graph can
-/// drive many concurrent runs.
+/// A finished workflow. It contains the steps and connections, not the state, so many runs can
+/// use it at the same time.
 pub struct Graph<S: GraphState> {
     entry: String,
     nodes: BTreeMap<String, Arc<dyn Node<S>>>,
@@ -84,32 +72,23 @@ impl<S: GraphState> std::fmt::Debug for Graph<S> {
 }
 
 impl<S: GraphState> Graph<S> {
-    /// Start building a graph.
+    /// Starts a new workflow.
     pub fn builder() -> GraphBuilder<S> {
         GraphBuilder::new()
     }
 
-    /// The entry node name.
+    /// Returns the name of the first step.
     pub fn entry(&self) -> &str {
         &self.entry
     }
 
-    /// The registered node names, sorted.
+    /// Returns the names of all steps in alphabetical order.
     pub fn node_names(&self) -> Vec<&str> {
         self.nodes.keys().map(String::as_str).collect()
     }
 
-    /// Every node's outgoing control flow, sorted by node name, the reviewable *shape* of
-    /// the graph. Static targets come sorted and deduplicated and may include [`END`]; a
-    /// conditional edge reports [`EdgeShape::Conditional`] with no targets, because a
-    /// router's decision depends on state and a fabricated one would be a lie. Pair with
-    /// [`entry`](Self::entry) and [`interrupt_gates`](Self::interrupt_gates) for the full
-    /// pre-run shape; [`to_dot`](Self::to_dot) and [`to_mermaid`](Self::to_mermaid) render
-    /// exactly this.
-    ///
-    /// The export exists because the wiring is not always in the reviewer's hand: presets
-    /// and nested subgraphs wire their edges inside the crate, so approving such a
-    /// workflow without an export would mean reading framework source.
+    /// Returns each step and where it leads, in alphabetical order. Use it in a test that
+    /// notices when a connection changes.
     pub fn topology(&self) -> Vec<(String, EdgeShape)> {
         self.branches
             .iter()
@@ -128,17 +107,13 @@ impl<S: GraphState> Graph<S> {
             .collect()
     }
 
-    /// The nodes gated by [`interrupt_before`](GraphBuilder::interrupt_before), sorted.
-    /// Where a run pauses for a human is part of the shape a reviewer must see, so the
-    /// gates are exported beside [`topology`](Self::topology) rather than left to `Debug`.
+    /// Returns the steps before which the workflow waits for a person.
     pub fn interrupt_gates(&self) -> Vec<&str> {
         self.interrupt_before.iter().map(String::as_str).collect()
     }
 
-    /// Render the graph as a [Mermaid](https://mermaid.js.org) flowchart, a deterministic
-    /// review artifact built on [`topology`](Self::topology): nodes sorted by name, an
-    /// interrupt-before gate drawn as a hexagon, and a conditional edge drawn dashed into
-    /// an unlabelled `?` (a router's real target depends on state, so none is fabricated).
+    /// Draws the workflow as a Mermaid diagram. A step that waits for a person is a hexagon, and
+    /// a decision that depends on the state is a dashed line to a question mark.
     ///
     /// ```
     /// # use polarstrike_agentic::graph::{END, FnNode, Graph, GraphBuildError, GraphState, NodeError};
@@ -155,8 +130,8 @@ impl<S: GraphState> Graph<S> {
     ///     .build()?;
     /// let mermaid = graph.to_mermaid();
     /// assert!(mermaid.starts_with("flowchart TD"));
-    /// assert!(mermaid.contains("n0{{\"act\"}}")); // the approval gate is a hexagon
-    /// assert!(mermaid.contains("n1 --> n0")); // plan → act
+    /// assert!(mermaid.contains("n0{{\"act\"}}")); // a step that waits for a person is a hexagon
+    /// assert!(mermaid.contains("n1 --> n0")); // from plan to act
     /// # Ok::<(), GraphBuildError>(())
     /// ```
     pub fn to_mermaid(&self) -> String {
@@ -220,10 +195,8 @@ impl<S: GraphState> Graph<S> {
         out
     }
 
-    /// Render the graph in [Graphviz](https://graphviz.org) DOT, the same deterministic
-    /// shape as [`to_mermaid`](Self::to_mermaid): nodes sorted by name (boxes; a hexagon
-    /// for an interrupt-before gate), a `doublecircle` for [`END`], and a conditional edge
-    /// drawn dashed into a diamond `?` rather than pretending to know a router's decision.
+    /// Draws the workflow in the language of Graphviz, with the same content as
+    /// [`to_mermaid`](Self::to_mermaid).
     ///
     /// ```
     /// # use polarstrike_agentic::graph::{FnNode, Graph, GraphBuildError, GraphState, NodeError};
@@ -237,7 +210,7 @@ impl<S: GraphState> Graph<S> {
     ///     .build()?;
     /// let dot = graph.to_dot();
     /// assert!(dot.starts_with("digraph {"));
-    /// assert!(dot.contains("n0 -> c0 [style=dashed];")); // the conditional edge, honestly unlabelled
+    /// assert!(dot.contains("n0 -> c0 [style=dashed];")); // a decision is a dashed line
     /// # Ok::<(), GraphBuildError>(())
     /// ```
     pub fn to_dot(&self) -> String {
@@ -319,46 +292,43 @@ impl<S: GraphState> Graph<S> {
     }
 }
 
-/// A graph-construction failure, caught at [`build`](GraphBuilder::build), before any run.
+/// Why a workflow could not be built. You see it before anything runs.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GraphBuildError {
-    /// No entry node was set.
+    /// Nobody said where the workflow begins. Call [`GraphBuilder::entry`].
     #[error("no entry node was set")]
     NoEntry,
-    /// The entry node was never registered.
+    /// The first step does not exist.
     #[error("entry node `{0}` was not registered")]
     UnknownEntry(String),
-    /// An edge starts from a node that was never registered.
+    /// A connection begins at a step that does not exist.
     #[error("edge from unknown node `{0}`")]
     UnknownSource(String),
-    /// A static edge targets a node that does not exist (and is not `END`).
+    /// A connection leads to a step that does not exist.
     #[error("edge from `{from}` targets unknown node `{to}`")]
     UnknownTarget {
-        /// The source node.
+        /// The step where it begins.
         from: String,
-        /// The missing target.
+        /// The name that does not exist.
         to: String,
     },
-    /// A registered node has no outgoing branch (a dead end); add an edge, or an edge to
-    /// [`END`].
+    /// Nothing comes after this step. Connect it to another one or to [`END`].
     #[error("node `{0}` has no outgoing edge (add one, or an edge to END)")]
     DanglingNode(String),
-    /// No nodes were registered.
+    /// The workflow has no steps.
     #[error("the graph has no nodes")]
     Empty,
-    /// A registered node that nothing can route to, the mirror of
-    /// [`DanglingNode`](Self::DanglingNode), and the shape an overwritten edge leaves
-    /// behind.
+    /// Nothing leads to this step. Often a second [`GraphBuilder::edge`] replaced the first one.
     #[error("node `{0}` is unreachable from the entry node (nothing routes to it)")]
     UnreachableNode(String),
-    /// A preset was given colliding node names, e.g. the maker equals the critic, two workers
-    /// share a name, or a worker equals the supervisor.
+    /// Two steps given to [`presets::reflection`](crate::graph::presets::reflection) or
+    /// [`presets::supervisor`](crate::graph::presets::supervisor) have the same name.
     #[error("colliding node name `{0}`")]
     NameCollision(String),
 }
 
-/// A fluent builder for a [`Graph`].
+/// Collects the steps and connections of a workflow.
 pub struct GraphBuilder<S: GraphState> {
     nodes: BTreeMap<String, Arc<dyn Node<S>>>,
     branches: BTreeMap<String, Branch<S>>,
@@ -382,7 +352,7 @@ impl<S: GraphState> std::fmt::Debug for GraphBuilder<S> {
 }
 
 impl<S: GraphState> GraphBuilder<S> {
-    /// An empty builder.
+    /// Creates an empty one. [`Graph::builder`] does the same.
     pub fn new() -> Self {
         Self {
             nodes: BTreeMap::new(),
@@ -392,39 +362,39 @@ impl<S: GraphState> GraphBuilder<S> {
         }
     }
 
-    /// Register a node under its own [`name`](Node::name) (replacing any previous one).
+    /// Adds a step. A step with the same name is replaced.
     #[must_use]
     pub fn node(mut self, node: impl Node<S> + 'static) -> Self {
         self.nodes.insert(node.name().to_string(), Arc::new(node));
         self
     }
 
-    /// Register a pre-boxed node (useful for `Arc<dyn Node<S>>` shared across graphs).
+    /// Adds a step that other workflows use too.
     #[must_use]
     pub fn add_node(mut self, node: Arc<dyn Node<S>>) -> Self {
         self.nodes.insert(node.name().to_string(), node);
         self
     }
 
-    /// Set the entry node.
+    /// Sets the first step.
     #[must_use]
     pub fn entry(mut self, name: impl Into<String>) -> Self {
         self.entry = Some(name.into());
         self
     }
 
-    /// A plain edge `from → to` (use [`END`] as `to` to end the path).
+    /// Connects a step to the next one. Use [`END`] as the target to end the path.
+    ///
+    /// A second call for the same step replaces the first one. To start several steps, use
+    /// [`fan_out`](Self::fan_out).
     #[must_use]
-    /// A second edge from the same node REPLACES the first. It does not fan out; that is
-    /// [`fan_out`](Self::fan_out). Whatever the first edge pointed at usually becomes
-    /// unreachable, and [`build`](Self::build) refuses that.
     pub fn edge(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
         self.branches
             .insert(from.into(), Branch::To(vec![to.into()]));
         self
     }
 
-    /// A fan-out edge: after `from`, run all of `targets` concurrently.
+    /// Starts several steps at the same time after a step.
     #[must_use]
     pub fn fan_out(
         mut self,
@@ -438,8 +408,8 @@ impl<S: GraphState> GraphBuilder<S> {
         self
     }
 
-    /// A conditional edge: after `from`, `router` picks the next node(s) from the state.
-    /// Returning `END` (or an empty vec) ends the path.
+    /// Lets a function read the state and choose the next steps. [`END`] or an empty list ends
+    /// the path.
     #[must_use]
     pub fn conditional(
         mut self,
@@ -451,22 +421,22 @@ impl<S: GraphState> GraphBuilder<S> {
         self
     }
 
-    /// Pause for a human *before* this node runs (an approval gate). The run yields a
-    /// [`GraphTurn::Interrupted`](crate::graph::GraphTurn) / returns
-    /// [`GraphOutcome::Interrupted`](crate::graph::GraphOutcome) with a checkpoint; resume
-    /// after collecting the human's decision.
+    /// Waits for a person before a step runs.
+    ///
+    /// The run ends as [`GraphOutcome::Interrupted`](crate::graph::GraphOutcome::Interrupted)
+    /// with a checkpoint. Continue it with
+    /// [`GraphSession::resume`](crate::graph::GraphSession::resume) when the decision is there.
     #[must_use]
     pub fn interrupt_before(mut self, name: impl Into<String>) -> Self {
         self.interrupt_before.insert(name.into());
         self
     }
 
-    /// Validate and compile the graph.
+    /// Checks the connections and returns the workflow.
     ///
     /// # Errors
     ///
-    /// A [`GraphBuildError`] for an empty graph, a missing/unknown entry, an edge from or to
-    /// an unknown node, or a node with no outgoing edge.
+    /// Returns a [`GraphBuildError`] if something is missing or does not exist.
     pub fn build(self) -> Result<Graph<S>, GraphBuildError> {
         if self.nodes.is_empty() {
             return Err(GraphBuildError::Empty);

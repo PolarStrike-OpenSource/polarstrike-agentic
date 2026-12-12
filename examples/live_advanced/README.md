@@ -188,8 +188,8 @@ model names are literals in `main`.
   graph runtime against the same local Ollama.
 * [`secrets_and_scanning`](../secrets_and_scanning/), the injection tripwire with a scripted
   provider, so it runs offline and has recorded output.
-* [`docs/security-model.md`](../../docs/security-model.md), where the fence sits in the layered
-  defences, and the residual risks the crate says it does not close.
+* [Security model](../../docs/security/security-model.md), where the fence sits among
+  the other defenses, and what stays your decision.
 
 ---
 

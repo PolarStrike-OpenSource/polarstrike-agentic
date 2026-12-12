@@ -1,22 +1,12 @@
-//! Model providers: the transport abstraction the runner speaks.
+//! Models, and what is sent to them and comes back.
 //!
-//! A [`Provider`] is one chat-completions round trip. Adapters own their own transport
-//! details (endpoints, auth, retries); the kernel never sees any of it. Secret *resolution*
-//! stays consumer-side, adapters receive a ready key, never a vault reference, so the
-//! framework carries no platform coupling.
+//! A [`Provider`] makes one call to a model. This module has providers for APIs in the style of
+//! OpenAI, for Anthropic, Gemini and Azure OpenAI, and wrappers that add retries, a fallback, a
+//! pause between calls and a cache. Wrappers are providers too, so you can combine them.
 //!
-//! # Two rules every adapter here obeys
-//!
-//! **A key is never printable.** Adapters hold their credential as a
-//! [`SecretString`](crate::secret::SecretString), which has no `Display` and whose `Debug`
-//! is a fixed redaction marker. A `#[derive(Debug)]` on an adapter, or on anything holding
-//! one, therefore cannot leak it into a log, a span, or a panic message.
-//!
-//! **A reply says what actually served it.** [`ChatReply`] carries the provider id and the
-//! model the endpoint reported, not the model that was requested. Those differ more often
-//! than they look like they should: a fallback chain moves to another vendor entirely, a
-//! gateway silently remaps a deprecated id, a pool answers from whichever deployment was
-//! warm. The run record is the oracle for "what ran"; configuration is not.
+//! Keys are kept in a [`SecretString`](crate::secret::SecretString) and are never printed. A
+//! [`ChatReply`] names the model that really answered, which is not always the one you asked
+//! for.
 
 pub mod anthropic;
 pub mod azure;
@@ -93,43 +83,33 @@ const ERROR_BODY_CAP: usize = 300;
 /// whatever is severed at the cut can never reach the kept excerpt.
 const SCRUB_INPUT_CAP: usize = 64 * 1024;
 
-/// Where a provider that supports explicit prompt caching should place its breakpoints.
+/// Which part of the conversation the provider may keep in its cache.
 ///
-/// An agentic loop is the shape prompt caching exists for: every round resends the same
-/// system prompt, the same tool catalogue, and a transcript that only ever grows at the
-/// end. Without a breakpoint that whole prefix is re-read, and re-billed, on every
-/// round, so the *n*th round of a run pays for the first *n−1* rounds again.
-///
-/// This is a request to the adapter, not a guarantee. Providers that cache automatically
-/// (OpenAI) ignore it and report their hits anyway; providers with no cache at all ignore
-/// it entirely. Nothing here changes what the model is *sent*, only what the provider is
-/// permitted to reuse, so a cached round and an uncached one produce the same prompt.
+/// A run sends the same instructions with every call. If the provider keeps them, it charges
+/// less for them. The model sees the same text either way. Providers without this feature ignore
+/// the setting, and some have a cache that works without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptCache {
-    /// Emit no cache markers. Automatic provider-side caching still applies.
+    /// Asks for nothing. This is the default.
     #[default]
     Off,
-    /// Mark the end of the system prompt, the largest prefix that is stable for the
-    /// whole run, and the one worth caching in almost every loop.
+    /// Keeps the system prompt. This is the right choice for most runs.
     System,
-    /// Mark the system prompt *and* the end of the transcript so far, so each round can
-    /// re-read every round before it. The higher-yield setting for a long tool-using run,
-    /// at the cost of a cache write per round.
+    /// Keeps the system prompt and the conversation so far. It helps long runs with many tools.
     ///
-    /// Worth measuring rather than assuming: a write costs more than a plain prompt token,
-    /// so a short run can pay more than it saves. [`Usage::cache_hit_percent`](crate::step::Usage::cache_hit_percent) is the
-    /// figure to check.
+    /// Writing to the cache costs more than normal tokens, so a short run can become more
+    /// expensive. Check [`Usage::cache_hit_percent`](crate::step::Usage::cache_hit_percent).
     SystemAndTranscript,
 }
 
 impl PromptCache {
-    /// Whether any breakpoint is emitted at all.
+    /// Returns `true` if anything may be kept.
     #[must_use]
     pub const fn is_on(self) -> bool {
         !matches!(self, Self::Off)
     }
 
-    /// Whether the transcript, and not only the system prompt, gets a breakpoint.
+    /// Returns `true` if the conversation may be kept too, not only the system prompt.
     #[must_use]
     pub const fn marks_transcript(self) -> bool {
         matches!(self, Self::SystemAndTranscript)
@@ -172,13 +152,8 @@ pub(crate) fn openai_messages(messages: &[Message]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The largest a single attachment may be on the wire, encoded.
-///
-/// Chosen below the smallest per-image limit the major providers publish, so an over-cap
-/// attachment is refused here with a message naming the cap rather than as an opaque 400
-/// after the bytes have already been uploaded. Bounding it is the same discipline every
-/// other input in this crate gets: an unbounded request body is a spend and latency hazard
-/// exactly like an unbounded response.
+/// How large one attachment may be, encoded: 5 MiB. A larger one is refused before anything is
+/// sent.
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 
 /// Refuse a transcript this crate must not send.
@@ -295,41 +270,27 @@ pub(crate) fn finalize_body(body: &mut Value, params: &ChatParams) {
     }
 }
 
-/// Parameters for one chat call.
-///
-/// `#[non_exhaustive]`: models keep growing knobs, reasoning effort, thinking budgets,
-/// server-side tools, and every one of them would otherwise be a breaking change here.
-/// Build with [`new`](ChatParams::new) and the `with_*` chain. For a knob this struct does
-/// not name at all, see [`with_provider_params`](ChatParams::with_provider_params), which
-/// is the seam that keeps a new vendor parameter from requiring a new adapter.
+/// Which model to call, and how.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ChatParams {
-    /// The model identifier the provider should run.
+    /// The name of the model.
     pub model: String,
-    /// Sampling temperature, or `None` to send none at all and take the endpoint's default.
-    ///
-    /// Optional because "omit this field" is a real requirement, not an edge case: reasoning
-    /// models reject a temperature they did not ask for, and a value the caller never chose
-    /// is not a neutral default when the endpoint treats its presence as meaningful.
+    /// How much the model varies its replies. With `None`, nothing is sent, and the provider
+    /// decides.
     pub temperature: Option<f64>,
-    /// Optional hard cap on completion tokens (`None` = provider default).
-    ///
-    /// This bounds **one completion**. It is not a session budget, for that, see
-    /// [`Bounds::max_total_tokens`](crate::bounds::Bounds::max_total_tokens), which bounds
-    /// the cumulative spend of a whole loop.
+    /// How long one reply may be, in tokens. To limit the whole run, use
+    /// [`Bounds::max_total_tokens`](crate::bounds::Bounds::max_total_tokens).
     pub max_tokens: Option<u64>,
-    /// Where the provider may place prompt-cache breakpoints. Defaults to
-    /// [`PromptCache::Off`].
+    /// Which part of the conversation the provider may keep in its cache.
     pub prompt_cache: PromptCache,
-    /// Vendor-specific request fields, merged into the request body verbatim.
-    ///
-    /// See [`with_provider_params`](ChatParams::with_provider_params).
+    /// Further fields for the request, exactly as the provider expects them.
     pub provider_params: Option<Value>,
 }
 
 impl ChatParams {
-    /// Params with a conservative low temperature suited to analytical work.
+    /// Creates the parameters for a model with a low temperature, which suits analysis better
+    /// than creative writing.
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),
@@ -340,11 +301,7 @@ impl ChatParams {
         }
     }
 
-    /// Send no temperature at all, taking whatever the endpoint defaults to.
-    ///
-    /// Needed because a reasoning model generally refuses a temperature rather than
-    /// ignoring it, and until this existed there was no way to leave the field out, the
-    /// only escape was a hand-written adapter.
+    /// Sends no temperature. Many reasoning models refuse a request that has one.
     ///
     /// ```
     /// use polarstrike_agentic::provider::ChatParams;
@@ -358,17 +315,11 @@ impl ChatParams {
         self
     }
 
-    /// Merge vendor-specific fields into the request body.
+    /// Adds fields to the request that this crate does not know, such as the effort of a
+    /// reasoning model.
     ///
-    /// The escape hatch, and deliberately a blunt one. Providers ship knobs faster than any
-    /// abstraction can name them, reasoning effort, thinking budgets, `top_p`,
-    /// `max_completion_tokens`, safety settings, server-side tools, and without a seam,
-    /// reaching one means forking an adapter of a thousand-odd lines and re-deriving its
-    /// SSE handling, byte caps, error scrubbing and lenient usage coercion. That is a bad
-    /// trade for one JSON field.
-    ///
-    /// Merged **last**, so it wins over what the adapter built, and merged *recursively*,
-    /// so a nested config block is extended rather than replaced:
+    /// They are added last and win over what the crate wrote. An object inside is extended, not
+    /// replaced. Never put text from a model in here.
     ///
     /// ```
     /// use polarstrike_agentic::provider::ChatParams;
@@ -379,19 +330,13 @@ impl ChatParams {
     ///     .with_provider_params(json!({ "thinking": { "type": "adaptive" } }));
     /// assert!(params.provider_params.is_some());
     /// ```
-    ///
-    /// Two things it is not. It is not a place for model output, these fields are trusted
-    /// and unscrubbed, and routing anything the model produced into them hands the model
-    /// control of your request. And it is not checked: a key that collides with one the
-    /// adapter sets will override it, including `model` and `messages`, so a wrong key here
-    /// fails at the endpoint rather than at compile time.
     #[must_use]
     pub fn with_provider_params(mut self, params: Value) -> Self {
         self.provider_params = Some(params);
         self
     }
 
-    /// Ask the provider to cache the reusable prefix of this call.
+    /// Sets which part of the conversation the provider may keep in its cache.
     ///
     /// ```
     /// use polarstrike_agentic::provider::{ChatParams, PromptCache};
@@ -405,14 +350,14 @@ impl ChatParams {
         self
     }
 
-    /// Set the sampling temperature.
+    /// Sets how much the model varies its replies.
     #[must_use]
     pub fn with_temperature(mut self, temperature: f64) -> Self {
         self.temperature = Some(temperature);
         self
     }
 
-    /// Cap the completion length for each individual call.
+    /// Limits how long each reply may be, in tokens.
     #[must_use]
     pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
         self.max_tokens = Some(max_tokens);
@@ -420,59 +365,36 @@ impl ChatParams {
     }
 }
 
-/// One model reply, its token accounting, and what actually served it.
+/// What a model answered, what it used, and who answered.
 ///
-/// `#[non_exhaustive]`: a reply is *produced*, by an adapter, or by a test double through
-/// [`new`](ChatReply::new) + [`with_usage`](ChatReply::with_usage) +
-/// [`served_by`](ChatReply::served_by) + [`from_cache`](ChatReply::from_cache), and read by
-/// field. Construction already flows through that builder chain (every field has a step), so
-/// closing the literal costs nothing, and new reply metadata can land without breaking every
-/// `Provider` adapter outside this crate.
+/// A provider of your own creates it with [`new`](Self::new) and the functions that follow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChatReply {
-    /// The assistant message content, verbatim.
+    /// The text of the reply.
     pub content: String,
-    /// Prompt tokens as reported by the provider (0 when genuinely unreported). A count
-    /// reported in the wrong JSON type, number-as-string, float, is coerced rather than
-    /// zeroed, because these counts feed the session's spend ceilings and a silent 0
-    /// would disable them.
+    /// The tokens sent, or 0 if the provider did not say.
     pub prompt_tokens: u64,
-    /// Completion tokens as reported by the provider (0 when genuinely unreported); the
-    /// same coercion note as [`ChatReply::prompt_tokens`] applies.
+    /// The tokens received, or 0 if the provider did not say.
     pub completion_tokens: u64,
-    /// The model the endpoint reported serving, falling back to the requested id when the
-    /// endpoint reports none. **Not** the configured model, see the module docs.
+    /// The model that answered, as the provider reported it.
     pub model: String,
-    /// The [`Provider::id`] of the adapter that served this reply. A decorator
-    /// (fallback, cache, retry, rate limit) reports the *inner* adapter that actually ran,
-    /// never itself.
+    /// The provider that answered. A wrapper reports the one inside it.
     pub provider: String,
-    /// Whether this reply came from a [`ResponseCache`](cache::ResponseCache) rather than
-    /// from the endpoint.
-    ///
-    /// Load-bearing, not informational: the token counts on a cache hit are the *original*
-    /// call's, and the session enforces hard token and cost ceilings
-    /// ([`Bounds::max_total_tokens`](crate::bounds::Bounds::max_total_tokens)). Counting
-    /// them as spend would let a fully-cached run exhaust a budget it never consumed,
-    /// inverting the cache's whole purpose. Cached tokens are reported separately, in
-    /// [`Usage::cached_tokens`](crate::step::Usage::cached_tokens), and never gated.
+    /// Whether the reply came from your own
+    /// [`ResponseCache`](crate::provider::cache::ResponseCache). Its tokens do not count against
+    /// the limits.
     pub served_from_cache: bool,
-    /// Prompt tokens the provider served from its **own** prompt cache, reported beside
-    /// [`prompt_tokens`](ChatReply::prompt_tokens) rather than within it.
-    ///
-    /// The opposite of [`served_from_cache`](ChatReply::served_from_cache) in the way that
-    /// decides billing: this call really was made and really was charged, only at the
-    /// cache rate. It is gated against the session's ceilings accordingly.
+    /// The sent tokens that the provider read from its cache. They are not part of
+    /// [`prompt_tokens`](Self::prompt_tokens), and they cost something.
     pub cache_read_tokens: u64,
-    /// Prompt tokens the provider wrote **into** its prompt cache on this call, charged,
-    /// commonly at a premium over an ordinary prompt token.
+    /// The sent tokens that the provider stored in its cache. They often cost more than normal
+    /// ones.
     pub cache_write_tokens: u64,
 }
 
 impl ChatReply {
-    /// A reply with no usage and no attribution, fill them in with
-    /// [`with_usage`](ChatReply::with_usage) and [`served_by`](ChatReply::served_by).
+    /// Creates a reply with a text.
     pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
@@ -486,14 +408,15 @@ impl ChatReply {
         }
     }
 
-    /// Mark this reply as served from a cache rather than from the endpoint.
+    /// Marks the reply as one from your own cache.
     #[must_use]
     pub fn from_cache(mut self) -> Self {
         self.served_from_cache = true;
         self
     }
 
-    /// Record the token counts the endpoint reported.
+    /// Adds the tokens: sent, then received. Do this in a provider of your own, because the
+    /// limits on tokens and cost depend on it.
     #[must_use]
     pub fn with_usage(mut self, prompt_tokens: u64, completion_tokens: u64) -> Self {
         self.prompt_tokens = prompt_tokens;
@@ -501,12 +424,8 @@ impl ChatReply {
         self
     }
 
-    /// Record the prompt-cache traffic the endpoint reported: tokens read from its cache,
-    /// and tokens written to it.
-    ///
-    /// These sit *beside* [`with_usage`](ChatReply::with_usage)'s counts, never inside
-    /// them, providers report cached prompt tokens outside their ordinary input count,
-    /// and an adapter that folds them together bills the discount at the full rate.
+    /// Adds the tokens that the provider read from its cache and wrote to it. Do not include
+    /// them in [`with_usage`](Self::with_usage).
     #[must_use]
     pub fn with_cache_tokens(mut self, read_tokens: u64, write_tokens: u64) -> Self {
         self.cache_read_tokens = read_tokens;
@@ -514,7 +433,7 @@ impl ChatReply {
         self
     }
 
-    /// Record which provider and model actually served this reply.
+    /// Adds who answered: the provider, then the model.
     #[must_use]
     pub fn served_by(mut self, provider: impl Into<String>, model: impl Into<String>) -> Self {
         self.provider = provider.into();
@@ -522,7 +441,7 @@ impl ChatReply {
         self
     }
 
-    /// The attribution to stamp onto the session's step records.
+    /// Returns who answered, for the record.
     #[must_use]
     pub fn attribution(&self) -> Attribution {
         Attribution::new(self.model.clone(), self.provider.clone())
@@ -543,72 +462,52 @@ impl<'a> From<&'a ChatReply> for ModelReply<'a> {
     }
 }
 
-/// Provider failures. Transport and status problems are retryable at the adapter's
-/// discretion; a malformed body is not.
-///
-/// Response bodies carried here are **scrubbed and bounded**
-/// ([`crate::secret::scrub`], 300 characters). Endpoints echo request
-/// material, including the credential that failed, back in error payloads, and consumers
-/// log these errors, so an unfiltered body is a credential-disclosure path. The excerpt is
-/// kept rather than dropped because the operator genuinely needs the upstream reason.
+/// Why a model did not answer. Keys are removed from the texts, and long texts are cut after 300
+/// characters.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProviderError {
-    /// The request never completed (connect, DNS, timeout).
+    /// The request did not get through, for example because there is no connection.
     #[error("provider transport error: {0}")]
     Transport(String),
-    /// The endpoint answered with a non-success status.
+    /// The provider answered with an error.
     #[error("provider returned status {status}: {body}")]
     Status {
-        /// The HTTP status code.
+        /// The HTTP status.
         status: u16,
-        /// A scrubbed, bounded excerpt of the response body.
+        /// The beginning of the answer.
         body: String,
     },
-    /// The endpoint rate-limited the request (HTTP 429). `retry_after` carries the server's
-    /// advertised delay when present, so a retry layer can honor it instead of guessing.
+    /// The provider received too many requests (HTTP 429).
     #[error("provider rate-limited (retry after {retry_after:?})")]
     RateLimited {
-        /// The server-advertised delay before retrying, when provided (`Retry-After`).
+        /// How long to wait, if the provider said so.
         retry_after: Option<std::time::Duration>,
-        /// A scrubbed, bounded excerpt of the response body.
+        /// The beginning of the answer.
         body: String,
     },
-    /// The response body did not match the expected shape.
+    /// The answer does not have the expected form. Check the address.
     #[error("provider response was malformed")]
     Malformed,
-    /// The endpoint answered successfully and produced no usable text, and the body says why.
-    ///
-    /// Distinct from [`Malformed`](Self::Malformed), and the distinction is the operator's
-    /// next move. A Gemini `SAFETY` block, an Azure `content_filter`, and an Anthropic
-    /// `stop_reason: max_tokens` with nothing emitted are all *exactly* the shape the vendor
-    /// documents, the vendor is stating a refusal, not sending a broken body. Reported as
-    /// malformed they read as a parser bug or a broken gateway, and the three real fixes
-    /// (rephrase, adjust the safety settings, raise the token budget) all look like "file a
-    /// bug" instead.
-    ///
-    /// Not retryable: the reason is a property of the request, so the same call gets the same
-    /// refusal.
+    /// The provider answered, but without any text, and said why. Usually a content filter
+    /// refused the request, or the limit for the length of the reply was too low.
     #[error("provider produced no content: {reason}")]
     NoContent {
-        /// The vendor's own reason, as `field=value` when the body states one.
+        /// The reason of the provider.
         reason: String,
     },
-    /// The request could not be sent as constructed, a refusal by this crate, before any
-    /// network call, because sending it would violate a stated guarantee.
+    /// This crate refused the request before sending it, for example because an attachment is
+    /// too large.
     #[error("provider request refused: {reason}")]
     UnsupportedInput {
-        /// What was wrong, in terms the caller can act on. Never echoes attachment bytes.
+        /// What has to change.
         reason: String,
     },
 }
 
 impl ProviderError {
-    /// Whether retrying this failure could plausibly succeed.
-    ///
-    /// Transport faults and 5xx/408/409 statuses are transient; rate limiting is transient
-    /// *with a delay*. A 4xx that is not one of those is a request the endpoint will refuse
-    /// identically forever, retrying it burns budget and hides the real error.
+    /// Returns `true` if the same request could work later. A wrong key or a wrong name of a
+    /// model returns `false`.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -623,31 +522,10 @@ impl ProviderError {
         }
     }
 
-    /// Whether this failure says something about the **endpoint** rather than about the
-    /// request that was sent to it.
+    /// Returns `true` if the provider is the problem, and `false` if the request is.
     ///
-    /// Not the same question as [`is_retryable`](Self::is_retryable), which asks whether
-    /// sending the same request again could succeed. `Malformed` answers *no* there and
-    /// *yes* here: a provider returning garbage is a provider worth avoiding, even though
-    /// re-asking it will not help.
-    ///
-    /// A fallback chain cools a provider that fails, so every later request prefers a
-    /// sibling. That is right for an endpoint that is down, throttled, misconfigured or
-    /// returning nonsense. It is wrong for a refusal the endpoint was correct to give: a
-    /// content filter, a safety block, a `max_tokens` truncation, or an input this crate
-    /// declined to send are all properties of **that one request**, identical on the next
-    /// one, and no evidence at all that the endpoint is unwell. Cooling for them degrades
-    /// routing for every unrelated call that follows.
-    ///
-    /// `UnsupportedInput` is the clearest case: this crate raises it *before* the call, so
-    /// the endpoint never answered and cooling it punishes a provider that was never asked.
-    ///
-    /// A `Status` counts as a fault whatever the code. A 401, 403 or 404 is this endpoint's
-    /// own misconfiguration, and preferring a sibling is exactly right. A 400 is the
-    /// request, and cooling for it is harmless: either every provider in the chain rejects
-    /// it identically, in which case all of them cool and the order is unchanged, or one
-    /// accepts what another refused, which is precisely the preference a chain exists to
-    /// express.
+    /// [`FallbackProvider`](crate::provider::fallback::FallbackProvider) uses it. A provider
+    /// that is down is avoided for a while. One that refused a single request is not.
     #[must_use]
     pub fn indicates_endpoint_fault(&self) -> bool {
         // Exhaustive, with no wildcard: a new variant must be classified here deliberately
@@ -661,7 +539,7 @@ impl ProviderError {
         }
     }
 
-    /// The server-advertised retry delay, when the failure carried one.
+    /// Returns how long to wait, if the provider said so.
     #[must_use]
     pub fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
@@ -671,65 +549,52 @@ impl ProviderError {
     }
 }
 
-/// Whether an HTTP status could plausibly succeed later: 408 request timeout, 409 conflict,
-/// 429, and every 5xx.
+/// Returns `true` for a status that could go away: 408, 409, 429 and everything from 500.
 ///
-/// This is the **classifier** behind [`ProviderError::is_retryable`]. It is deliberately
-/// broader than [`crate::provider::retry::RETRYABLE_STATUSES`],
-/// the list [`RetryProvider`](crate::provider::retry::RetryProvider) actually spends attempts
-/// on: "might succeed" and "worth the budget" are different questions, and the permanent 5xx
-/// (501, 505) answer yes to the first and no to the second. Both are public; a consumer
-/// writing its own backoff picks the one matching its question.
+/// [`RetryProvider`](crate::provider::retry::RetryProvider) uses the stricter
+/// [`retry::is_retryable_status`], because not each of them is worth another try.
 #[must_use]
 pub fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 409 || status == 429 || (500..600).contains(&status)
 }
 
-/// A chat-completions transport.
+/// Makes calls to a model. Implement it to connect one that this crate does not know.
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// A short, stable identifier for this adapter, recorded as
-    /// [`ChatReply::provider`] so a run says which transport served it.
-    ///
-    /// Adapters in this crate return their vendor slug (`openai`, `anthropic`, `gemini`,
-    /// `azure_openai`). The default is `"unknown"` so an external implementation still
-    /// compiles, an unattributed run is honestly *labelled* unattributed rather than
-    /// silently mislabelled.
+    /// Returns a short name for the record, such as `anthropic`. The default is `unknown`.
     fn id(&self) -> &str {
         "unknown"
     }
 
-    /// One chat round trip over `messages`.
+    /// Sends the conversation and returns the reply.
     ///
     /// # Errors
     ///
-    /// A [`ProviderError`] for a transport fault, a non-success status, rate limiting, or
-    /// a response that did not match the expected shape.
+    /// Returns a [`ProviderError`] if there is no usable reply.
     async fn chat(
         &self,
         params: &ChatParams,
         messages: &[Message],
     ) -> Result<ChatReply, ProviderError>;
 
-    /// The model ids the endpoint advertises. Defaults to empty, many local or proxy
-    /// endpoints expose no listing, and that must not be an error.
+    /// Returns the names of the models. The default is an empty list, because many servers do
+    /// not offer one.
     ///
     /// # Errors
     ///
-    /// A [`ProviderError`] when the endpoint has a listing and it could not be read.
+    /// Returns a [`ProviderError`] if the list exists and could not be read.
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
         Ok(Vec::new())
     }
 
-    /// One STREAMED chat round trip: `on_delta` fires per content chunk (live UX) and
-    /// the complete reply returns at the end, the loop always parses complete replies;
-    /// streaming is presentation. The default calls [`Provider::chat`] and fires the
-    /// callback once with the whole reply, so every provider is streamable; adapters
-    /// with true incremental transports override it.
+    /// Does the same as [`chat`](Self::chat) and passes each piece of the reply to `on_delta`
+    /// while it arrives.
+    ///
+    /// The default calls [`chat`](Self::chat) and passes the whole reply at once.
     ///
     /// # Errors
     ///
-    /// The same failures as [`Provider::chat`].
+    /// Returns the same errors as [`chat`](Self::chat).
     async fn chat_streamed(
         &self,
         params: &ChatParams,
@@ -741,23 +606,11 @@ pub trait Provider: Send + Sync {
         Ok(reply)
     }
 
-    /// The names of the provider-native functions this adapter will advertise on the wire,
-    /// or empty when it advertises none. Defaults to empty, so an external implementation
-    /// still compiles and is treated as not-native.
+    /// Returns the names of the tools that this provider sends for function calling. The default
+    /// is an empty list.
     ///
-    /// This exists so a **misconfiguration can be detected instead of run**. Native mode is
-    /// two independent switches, `AgenticBuilder::native_tools()` suppresses the
-    /// JSON-in-text protocol block, and the adapter's own
-    /// `with_native_tools(native_toolset(..))` puts the functions on the request. That second
-    /// one is inherent on each concrete adapter, **not** a method on this trait, and
-    /// flipping only the first produces a run where
-    /// the model is told about the tools in *neither* channel: no catalog in the prompt, no
-    /// functions on the request. Nothing errors. The model simply cannot know a tool exists
-    /// or how to conclude, and the run burns its rounds and stops.
-    ///
-    /// Names rather than the specs themselves: what the builder needs to compare is the
-    /// advertised *set* against the registry's dispatch set, and names are the part both
-    /// sides agree on regardless of each vendor's spec shape.
+    /// [`AgenticBuilder`](crate::agentic_runner::AgenticBuilder) compares it with its own tools
+    /// and refuses a run in which the two do not match.
     fn native_tool_names(&self) -> Vec<String> {
         Vec::new()
     }

@@ -142,8 +142,8 @@ empty closure (`src/graph/runner.rs`), so nothing is lost by streaming.
 - [`../hitl_approval/README.md`](../hitl_approval/README.md), the same graph runtime with the
   other control-flow primitive: a pause before an effectful node, with a serialisable
   checkpoint and a resume.
-- [`../../docs/workflows.md`](../../docs/workflows.md), the prose chapter for this module, and
-  the same reflection shape written out with two `AgenticNode`s instead of closures.
+- [Build a workflow](../../docs/workflows/build-a-workflow.md), graphs in prose, with the
+  ready-made shapes.
 
 ---
 

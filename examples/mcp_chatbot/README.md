@@ -162,7 +162,7 @@ no cross-turn state; continuity is a `Vec<Message>` the driver carries forward.
 - **Idempotency is in-memory and scoped to the run id.** It does not survive a process
   restart, and `ToolRegistry::forget_run` re-opens a retired run's slots. For an effect that
   must never repeat across processes, forward `ToolContext::idempotency_key` to a backend that
-  dedupes, see the residual-risk list in `docs/security-model.md`.
+  dedupes, see [this guide](../../docs/security/permissions-and-effects.md#let-your-payment-service-check-too).
 - **Three things are asserted; the rest is printed.** The assertions cover the server issuing
   exactly one refund, `desk__delete_account` not being dispatchable, and spend having accrued
   at all. The per-turn costs, the model attribution column, the step ordering and the sequence

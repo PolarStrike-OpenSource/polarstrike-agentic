@@ -66,7 +66,7 @@ class Bait:
         self.find = find
         self.replace = replace
         self.test = test  # cargo test filter
-        # Which numbered defence in docs/security-model.md this bait holds down, when
+        # Which numbered defence in docs/security/security-model.md this bait holds down, when
         # it maps to one. Most baits guard something narrower than a whole defence and
         # leave this None; the point is that every defence has AT LEAST one, which is a
         # claim the document makes in prose and nothing checked. See `check_defences`.
@@ -140,7 +140,7 @@ BAITS = [
             "                if let Some(r) = self.spend_stop() { return Ok(self.stop(r)); }"
         ),
         test="session::tests::a_valid_conclusion_wins",
-        defence=9,  # docs/security-model.md
+        defence=9,  # docs/security/security-model.md
     ),
     Bait(
         name="a credential named by its parameter cannot ride out in an error",
@@ -285,7 +285,7 @@ BAITS = [
             "                            \"Suspended for a decision - DISABLED\","
         ),
         test='a_gated_tool_suspends_the_run_without_executing_and_resumes_where_it_paused',
-        defence=10,  # docs/security-model.md
+        defence=10,  # docs/security/security-model.md
     ),
     Bait(
         name='the batch path reads the tool budget it was actually given',
@@ -359,7 +359,7 @@ BAITS = [
         find='        if self.usage.total_tokens() >= self.config.bounds.max_total_tokens {',
         replace='        if self.usage.total_tokens() >= self.config.bounds.max_total_tokens.saturating_add(1_000_000) {',
         test='session::tests::the_token_ceiling_is_inclusive_at_exactly_the_limit_and_open_one_under',
-        defence=8,  # docs/security-model.md
+        defence=8,  # docs/security/security-model.md
     ),
     Bait(
         name='the session cost ceiling fires at the number it was given',
@@ -620,7 +620,7 @@ BAITS = [
         find="        scrub(&error.to_string())",
         replace="        error.to_string()",
         test="provider::tests::a_transport_failure_is_scrubbed",
-        defence=13,  # docs/security-model.md
+        defence=13,  # docs/security/security-model.md
     ),
     Bait(
         name="the audit trail's join key is pinned by name",
@@ -651,7 +651,7 @@ BAITS = [
             "                    None,"
         ),
         test="graph::runner::tests::a_graph_trail_carries_identity",
-        defence=11,  # docs/security-model.md
+        defence=11,  # docs/security/security-model.md
     ),
     Bait(
         name="a graph-owned price list actually gates the workflow",
@@ -740,7 +740,7 @@ BAITS = [
         find="                Some(store) => store.reserve(caller.run_id(), &fingerprint).await,",
         replace="                Some(store) => store.reserve(caller.run_id(), &digest(&fingerprint)).await,",
         test="tool::tests::the_at_most_once_gate_reserves_on_the_identity_not_its_digest",
-        defence=7,  # docs/security-model.md
+        defence=7,  # docs/security/security-model.md
     ),
     Bait(
         name="an unconsultable idempotency store refuses rather than fires",
@@ -769,7 +769,7 @@ BAITS = [
         find="        if let Some(scanner) = &self.config.evidence_scanner {",
         replace="        if let Some(scanner) = None::<&crate::content::MarkerScanner> {",
         test="the_evidence_scanner_records_an_injection",
-        defence=3,  # docs/security-model.md
+        defence=3,  # docs/security/security-model.md
     ),
     Bait(
         name="a resume refuses a checkpoint this agent cannot dispatch",
@@ -969,7 +969,7 @@ BAITS = [
             "            let fenced = format!(\"{fenced}{bounded}\");"
         ),
         test="recalled_memory_reaches_the_model_as_fenced_evidence",
-        defence=14,  # docs/security-model.md
+        defence=14,  # docs/security/security-model.md
     ),
     Bait(
         name="a result cannot be filed under the wrong call",
@@ -1026,7 +1026,7 @@ BAITS = [
             "                        );"
         ),
         test="the_provider_is_handed_exactly_the_transcript_the_session_shows",
-        defence=16,  # docs/security-model.md
+        defence=16,  # docs/security/security-model.md
     ),
     Bait(
         name="only validation can mint a conclusion",
@@ -1047,7 +1047,7 @@ BAITS = [
             "    }"
         ),
         test="the_only_construction_of_a_conclusion_validates_it",
-        defence=4,  # docs/security-model.md
+        defence=4,  # docs/security/security-model.md
     ),
     Bait(
         name="nothing parses evidence",
@@ -1065,7 +1065,7 @@ BAITS = [
             "        let calls = match &self.state {"
         ),
         test="the_protocol_parser_is_reached_from_exactly_one_place",
-        defence=1,  # docs/security-model.md
+        defence=1,  # docs/security/security-model.md
     ),
     Bait(
         name="a cost ceiling that cannot fire says so, and only then",
@@ -1090,7 +1090,7 @@ BAITS = [
         "bait is that sixth holder",
         path="src/embedding.rs",
         find=(
-            "/// An OpenAI-compatible `/embeddings` endpoint bound to one model.\n"
+            "/// Ollama, vLLM, Mistral and many others do.\n"
             "#[derive(Debug, Clone)]\n"
             "pub struct OpenAiCompatEmbeddings {"
         ),
@@ -1101,7 +1101,7 @@ BAITS = [
             "    /// The key it holds.\n"
             "    pub key: crate::secret::SecretString,\n"
             "}\n\n"
-            "/// An OpenAI-compatible `/embeddings` endpoint bound to one model.\n"
+            "/// Ollama, vLLM, Mistral and many others do.\n"
             "#[derive(Debug, Clone)]\n"
             "pub struct OpenAiCompatEmbeddings {"
         ),
@@ -1151,16 +1151,14 @@ BAITS = [
     ),
     Bait(
         name="the security model can count its own defences",
-        why="the document lists the defences and then states in prose how many of them a bait "
-        "holds down, plus how many are exempt and why -- and nothing read the prose. A "
-        "seventeenth defence added to the list leaves all three numbers stale while the "
-        "paragraph goes on asserting completeness it no longer has, which is this crate's "
-        "most familiar shape: a table that lists a subset passes perfectly. The second "
-        "sentence is load-bearing too -- it exists so a reader who counts the baits and finds "
-        "two missing does not conclude the crate is lying about its own coverage",
-        path="docs/security-model.md",
-        find="of the sixteen above are covered that way.",
-        replace="of the fifteen above are covered that way.",
+        why="the document lists the defences in a table and then states in words how many "
+        "there are, and nothing read the words. A seventeenth defence added to the table "
+        "leaves the number stale while the sentence goes on asserting completeness it no "
+        "longer has, which is this crate's most familiar shape: a table that lists a subset "
+        "passes perfectly",
+        path="docs/security/security-model.md",
+        find="Each of these sixteen defenses has at least one test",
+        replace="Each of these fifteen defenses has at least one test",
         test="the_security_model_counts_its_own_defences_correctly",
     ),
     Bait(
@@ -1410,7 +1408,7 @@ BAITS = [
         find="        let (neutralized, hits) = self.neutralize(body);",
         replace="        let (neutralized, hits) = (body.to_string(), 0);",
         test="--test security_invariants a_tool_result_cannot_close_the_fence_and_write_outside_it",
-        defence=2,  # docs/security-model.md
+        defence=2,  # docs/security/security-model.md
     ),
     Bait(
         name="a tool definition is scanned as a definition, not as prose",
@@ -1461,7 +1459,7 @@ BAITS = [
         find="        let missing = caller.missing(&required);",
         replace="        let missing: Vec<String> = Vec::new();",
         test="--test security_invariants a_tool_never_runs_with_more_authority_than_its_caller",
-        defence=6,  # docs/security-model.md
+        defence=6,  # docs/security/security-model.md
     ),
     Bait(
         name="the allow-list is closed, and a fallback narrows it",
@@ -1475,7 +1473,7 @@ BAITS = [
         find="                    .filter(|fallback| fallback.names.contains(name))",
         replace="                    .filter(|_fallback| true)",
         test="--test security_invariants model_output_can_never_name_an_action_the_consumer_did_not_grant",
-        defence=5,  # docs/security-model.md
+        defence=5,  # docs/security/security-model.md
     ),
     Bait(
         name="a read-only registry cannot perform an effect",
@@ -1703,11 +1701,11 @@ BAITS = [
         "        f.write_str(&self.0)\n"
         "    }\n}\n\nimpl fmt::Debug for SecretString {",
         test="--test security_invariants a_secret_cannot_be_formatted_into_a_log_line",
-        defence=12,  # docs/security-model.md
+        defence=12,  # docs/security/security-model.md
     ),
     Bait(
         name="compaction cannot eat anything but fenced evidence",
-        why="defence 15 of the sixteen `docs/security-model.md` lists, and the only one "
+        why="defence 15 of the sixteen `docs/security/security-model.md` lists, and the only one "
         "of them with no bait: the compactor may touch fenced evidence and nothing else. "
         "One filter carries three separate protections at once -- the head holding the "
         "contract and grounding, the assistant's own turns, and any user message that is "
@@ -1719,7 +1717,7 @@ BAITS = [
         find="            .filter(|(_, m)| m.role == Role::User && m.content.starts_with(&self.evidence_prefix))",
         replace="            .filter(|(_, _m)| true)",
         test="a_compactor_under_pressure_still_touches_only_fenced_evidence",
-        defence=15,  # docs/security-model.md
+        defence=15,  # docs/security/security-model.md
     ),
     Bait(
         name="a caller-scoped recall refuses rather than widens",
@@ -1772,7 +1770,7 @@ BAITS = [
         name="a recorder that fails stops the run",
         why=(
             "SECURITY.md lists `a recorder failure that does not stop the run` among the "
-            "things it treats as a vulnerability, and docs/records-and-eval.md calls "
+            "things it treats as a vulnerability, and docs/operate/records.md calls "
             "audit-first a hard stance. Three tests assert it and no bait had ever watched "
             "one of them fail. Drop the `?` and nothing looks wrong: every step is still "
             "emitted, the run still finishes, the outcome still says Finished -- the trail "
@@ -2502,12 +2500,12 @@ def tree_is_clean() -> bool:
 def check_defences() -> int:
     """Every numbered defence in the security model is held down by at least one bait.
 
-    The document states this in prose -- "Sixteen of the sixteen above are covered that way"
-    -- and nothing checked it. That sentence is the crate's headline claim about its own
+    The document states this in prose -- "Each of these sixteen defenses has at least one
+    test" -- and nothing checked it. That sentence is the crate's headline claim about its own
     security posture, and it was exactly the shape this whole script exists to object to: a
     count somebody wrote down once, over a set that grows.
 
-    It reads the defence numbers out of `docs/security-model.md` rather than hard-coding
+    It reads the defence numbers out of `docs/security/security-model.md` rather than hard-coding
     sixteen, because a seventeenth defence added to the list is precisely the case where the
     claim silently stops being true.
 
@@ -2515,38 +2513,31 @@ def check_defences() -> int:
     something narrower than a whole defence, and pretending otherwise would turn this into a
     census of labels instead of a check on coverage. What matters is that no defence has zero.
     """
-    doc = ROOT / "docs" / "security-model.md"
+    doc = ROOT / "docs" / "security" / "security-model.md"
     if not doc.is_file():
         print(f"{doc} is missing; the defence list has nowhere to come from.", file=sys.stderr)
         return 1
     text = doc.read_text(encoding="utf-8")
     try:
         listing = text[
-            text.index("## The defenses, layer by layer") : text.index(
-                "## How each defence is enforced"
+            text.index("## How each defense works") : text.index(
+                "## Four checks before a tool runs"
             )
         ]
     except ValueError:
         print(
-            "the defence list or the enforcement section is gone from the security model, so "
+            "the table of defences or the section after it is gone from the security model, so "
             "this check has nothing to read -- and a check that reads nothing agrees with any "
             "number the prose cares to state.",
             file=sys.stderr,
         )
         return 1
-    listed = sorted(
-        int(match.group(1))
-        for match in re.finditer(r"^(\d+)\. \*\*", listing, re.M)
-    )
+    # The number of a defence is its row in the table, without the header and the rule.
+    titles = re.findall(r"^\| ([^|]+) \|", listing, re.M)[2:]
+    listed = list(range(1, len(titles) + 1))
     if len(listed) < 10:
         print(
             f"parsed only {len(listed)} defences out of the security model -- the scan broke.",
-            file=sys.stderr,
-        )
-        return 1
-    if listed != list(range(1, len(listed) + 1)):
-        print(
-            f"the defence list is not numbered 1..{len(listed)} without gaps: {listed}",
             file=sys.stderr,
         )
         return 1
@@ -2577,10 +2568,7 @@ def check_defences() -> int:
             file=sys.stderr,
         )
         for number in uncovered:
-            title = re.search(rf"^{number}\. \*\*(.+?)\*\*", listing, re.M)
-            print(
-                f"  {number}. {title.group(1) if title else '(untitled)'}", file=sys.stderr
-            )
+            print(f"  {number}. {titles[number - 1]}", file=sys.stderr)
         print(
             "\nEither bait it, or say plainly in the document that it is not baited and why.",
             file=sys.stderr,
@@ -2765,7 +2753,7 @@ def main() -> int:
     parser.add_argument(
         "--check-defences",
         action="store_true",
-        help="only verify every numbered defence in docs/security-model.md is held down by at "
+        help="only verify every numbered defence in docs/security/security-model.md is held down by at "
         "least one bait, and exit. Instant: it reads the document and the bait list, and "
         "builds nothing.",
     )

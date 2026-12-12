@@ -1,9 +1,4 @@
-//! Provider fallback chains: try the primary, fall through to the next on failure.
-//!
-//! Model endpoints go down, rate-limit, and misbehave; a resilient loop should degrade
-//! to a secondary (a different region, a cheaper model, a local endpoint) instead of
-//! failing the run. Every provider in the chain sees the identical request, the
-//! session/protocol layer neither knows nor cares which endpoint answered.
+//! Asks the next model when one does not answer.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -15,12 +10,10 @@ use async_trait::async_trait;
 use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::Message;
 
-/// An ordered chain of providers; each call walks the chain until one succeeds. A provider
-/// that fails is put in **cooldown** and de-prioritized (tried last) for a window, so a
-/// downed primary's timeout is not re-paid on every call, but it is still tried as a last
-/// resort, so a transient cooldown never hard-fails a call.
+/// A list of providers. Each call goes to the first one that answers.
 ///
-/// # Examples
+/// One that failed moves to the end of the list for a while, so that not every call waits for
+/// it. It is still asked if all the others fail.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -29,7 +22,7 @@ use crate::message::Message;
 /// use polarstrike_agentic::provider::fallback::FallbackProvider;
 /// use polarstrike_agentic::provider::{Provider, known};
 ///
-/// // The local server first; a second one while the first is down.
+/// // The local server first, and a second one while the first is down.
 /// let chain: Vec<Arc<dyn Provider>> = vec![Arc::new(known::ollama()), Arc::new(known::lm_studio())];
 /// let provider = FallbackProvider::new(chain).with_cooldown(Duration::from_secs(30));
 /// ```
@@ -49,12 +42,11 @@ impl std::fmt::Debug for FallbackProvider {
 }
 
 impl FallbackProvider {
-    /// A chain in priority order (first = primary).
+    /// Creates the list, with the preferred provider first.
     ///
     /// # Panics
     ///
-    /// On an empty chain, a fallback provider with nothing to call is a construction
-    /// bug, not a runtime state.
+    /// Panics if the list is empty.
     pub fn new(chain: Vec<Arc<dyn Provider>>) -> Self {
         assert!(
             !chain.is_empty(),
@@ -69,16 +61,15 @@ impl FallbackProvider {
         }
     }
 
-    /// Override how long a failed provider is de-prioritized before it is tried first again
-    /// (default 30 s).
+    /// Changes how long a provider that failed stays at the end. The default is 30 seconds.
     #[must_use]
     pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
         self.cooldown = cooldown;
         self
     }
 
-    /// The chain index that served the most recent successful call (best-effort under
-    /// concurrency; for telemetry, not control flow).
+    /// Returns the position of the provider that answered last, counted from 0. With several
+    /// calls at the same time it is only approximate, so use it for display.
     pub fn last_served(&self) -> usize {
         self.last_served.load(Ordering::Relaxed)
     }

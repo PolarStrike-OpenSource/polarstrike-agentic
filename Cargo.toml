@@ -1,6 +1,6 @@
 [package]
 name = "polarstrike-agentic"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A security-first agentic AI framework for Rust: sans-IO reasoning sessions, provenance-typed prompts, schema-validated actions, allow-listed typed tools, hard budgets, and durable step records."
@@ -12,9 +12,8 @@ readme = "README.md"
 keywords = ["ai", "llm", "agentic", "security", "framework"]
 categories = ["asynchronous", "development-tools"]
 # The published package: sources, tests, examples, docs, licenses, changelog, no
-# repository plumbing or working files. The docs ship file-by-file rather than by glob so
-# a working document dropped into docs/ can never ride into the package unnoticed; a new
-# chapter must be added here, which is the moment its publication is decided.
+# repository plumbing or working files. The
+# documentation repository copies docs/ from here, so the package holds the one source.
 include = [
     "src/**",
     "tests/**",
@@ -23,21 +22,9 @@ include = [
     # this out made the packaged crate fail its own suite, `api/README.md` was arriving only
     # because the bare `README.md` pattern below is depth-insensitive.
     "api/**",
-    "docs/README.md",
-    "docs/architecture.md",
-    "docs/cookbook.md",
-    "docs/getting-started.md",
-    "docs/memory-and-context.md",
-    "docs/mental-model.md",
-    "docs/protocol.md",
-    "docs/providers.md",
-    "docs/records-and-eval.md",
-    "docs/security-model.md",
-    "docs/use-cases.md",
-    "docs/sessions.md",
-    "docs/tools.md",
-    "docs/vs-langchain.md",
-    "docs/workflows.md",
+    # Every page in docs/ is listed in docs/SUMMARY.md, and a test fails for one that is not, so
+    # a working document cannot ride along.
+    "docs/**",
     "README.md",
     "CHANGELOG.md",
     "LICENSE-MIT",
@@ -54,7 +41,7 @@ include = [
 ]
 
 # docs.rs builds with every feature visible; --cfg docsrs lights up the automatic
-# per-feature annotations (doc_auto_cfg) on nightly rustdoc.
+# per-feature annotations (doc_cfg) on nightly rustdoc.
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

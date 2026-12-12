@@ -169,8 +169,9 @@ the model call in section 4.
 
 - [`rag_run`](../rag_run), the same trust boundary when the untrusted document arrives as a
   tool result rather than a template variable, and the session fences it for you.
-- [`docs/security-model.md`](../../docs/security-model.md), fencing in context: what it is
-  layered with, and why the default markers state the rule themselves.
+- [Compose prompts](../../docs/data/prompts.md) and
+  [Protect a run from hostile content](../../docs/security/hostile-content.md), templates and the
+  fence in prose.
 
 ---
 

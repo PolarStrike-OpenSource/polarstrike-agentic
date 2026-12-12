@@ -1,8 +1,4 @@
-//! The Anthropic-native adapter (`POST {base}/v1/messages`): the first transport whose
-//! wire shape is NOT the OpenAI one, proving the [`Provider`] abstraction carries. The
-//! differences it absorbs: auth via `x-api-key` + `anthropic-version` headers, the
-//! system prompt as a top-level `system` parameter (not a message), a REQUIRED
-//! `max_tokens`, content-block replies, and `input/output_tokens` usage naming.
+//! Models of Anthropic, through its own API.
 
 use super::BuildHttpClient;
 use std::time::Duration;
@@ -14,21 +10,20 @@ use super::{ChatParams, ChatReply, PromptCache, Provider, ProviderError};
 use crate::message::{AttachmentSource, Message, Role};
 use crate::secret::SecretString;
 
-/// This adapter's [`Provider::id`].
+/// The name in the record: `anthropic`.
 pub const PROVIDER_ID: &str = "anthropic";
 
 /// The default completion cap when [`ChatParams::max_tokens`] is unset, the Messages
 /// API refuses requests without one, so the adapter must always send something.
 const DEFAULT_MAX_TOKENS: u64 = 4_096;
 
-/// An Anthropic Messages API endpoint.
-///
-/// # Examples
+/// The Messages API of Anthropic. It needs a limit for the length of a reply, so the crate sends
+/// one if you did not set it.
 ///
 /// ```
 /// use polarstrike_agentic::provider::anthropic::AnthropicNative;
 ///
-/// // The base URL is the host: the adapter appends `/v1/messages` itself.
+/// // Only the host. The crate adds `/v1/messages` itself.
 /// let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
 /// let provider = AnthropicNative::new("https://api.anthropic.com", key);
 /// ```
@@ -42,8 +37,7 @@ pub struct AnthropicNative {
 }
 
 impl AnthropicNative {
-    /// An adapter for the hosted API (`https://api.anthropic.com`) or a compatible
-    /// gateway. The key is required. There is no keyless mode on this wire.
+    /// Creates one for `https://api.anthropic.com` or a gateway with the same API.
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
@@ -57,28 +51,24 @@ impl AnthropicNative {
         }
     }
 
-    /// Switch to native tool-calling. Pass the **same** specs used for the OpenAI wire
-    /// ([`ToolRegistry::native_specs`](crate::tool::ToolRegistry::native_specs) +
-    /// [`conclude_function_spec`](super::openai::conclude_function_spec)); the adapter
-    /// converts them to Anthropic's `input_schema` shape and normalizes `tool_use` replies
-    /// back into the kernel's one JSON action shape, so the session and protocol are
-    /// unchanged and consumers keep a single spec source across providers.
+    /// Sends your tools for function calling. Get the list from
+    /// [`native_toolset`](crate::agentic_runner::native_toolset), and call
+    /// [`AgenticBuilder::native_tools`](crate::agentic_runner::AgenticBuilder::native_tools) on the
+    /// run.
     #[must_use]
     pub fn with_native_tools(mut self, specs: Vec<Value>) -> Self {
         self.native_tools = Some(specs.iter().filter_map(to_anthropic_tool).collect());
         self
     }
 
-    /// Override the `anthropic-version` header.
+    /// Changes the version of the API in the header `anthropic-version`.
     #[must_use]
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
         self
     }
 
-    /// Override the whole-request timeout (default 120 s). A self-hosted or slow gateway, or a
-    /// local reasoning model behind an Anthropic-compatible proxy, can need much longer than the
-    /// default before the first token arrives.
+    /// Changes how long a call may take. The default is 120 seconds.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.http = reqwest::Client::builder()
@@ -87,19 +77,10 @@ impl AnthropicNative {
         self
     }
 
-    /// Use a caller-supplied HTTP client instead of the built-in one.
+    /// Uses your own HTTP client, for example with a proxy or a private certificate authority.
     ///
-    /// The seam for everything a network requires and this crate cannot guess: a private
-    /// CA bundle, a corporate egress proxy, client certificates for mTLS, connection-pool
-    /// tuning, or tracing middleware. Without it those are unreachable, an adapter that
-    /// builds its own client privately cannot be deployed inside an estate that mandates any
-    /// of them, whatever else the crate gets right.
-    ///
-    /// The client is used verbatim, **including its timeout**, which replaces this
-    /// adapter's default. Build the timeout into the client you pass.
-    ///
-    /// Order matters against [`with_timeout`](Self::with_timeout): that method builds a
-    /// FRESH client, so calling it afterwards discards the one passed here.
+    /// Its time limit replaces the one of this crate, so set one. Do not call
+    /// [`with_timeout`](Self::with_timeout) afterwards, because that creates a new client.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Ok(http);

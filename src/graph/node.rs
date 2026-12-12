@@ -1,10 +1,8 @@
-//! Nodes: the units of work a graph runs.
+//! The steps of a workflow.
 //!
-//! The core is the [`Node`] trait. [`FnNode`] adapts a plain async closure; `AgenticNode`
-//! wraps a whole [`AgenticSession`] as a node (an agentic run is
-//! a node); `SubgraphNode` nests a graph inside a node (composition). `RetryNode` and
-//! `FallbackNode` wrap any node with a visible failure policy, decorators, mirroring the
-//! provider layer's `RetryProvider` and `FallbackProvider`.
+//! [`FnNode`] runs a function, [`AgenticNode`] runs a model with tools, and [`SubgraphNode`]
+//! runs another workflow. [`RetryNode`] and [`FallbackNode`] wrap a step to handle its failures.
+//! For anything else, implement [`Node`].
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -30,62 +28,40 @@ use crate::session::{AgenticSession, SessionConfig};
 use crate::step::Usage;
 use crate::tool::{Caller, ToolRegistry};
 
-/// A node body failed. The message is surfaced in the audit trail and fails the graph run
-/// (fail-fast); keep it actionable.
-///
-/// The payload is private so the message can gain structure later without a breaking
-/// change: construct with [`msg`](NodeError::msg), read through
-/// [`message`](NodeError::message) or `Display` (identical, this error carries no prefix).
+/// A step failed. The workflow ends, unless the step is wrapped in a [`RetryNode`] or a
+/// [`FallbackNode`].
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct NodeError(String, Usage);
 
 impl NodeError {
-    /// A failure with the given message.
+    /// Creates an error with a message. It appears in the record.
     pub fn msg(message: impl Into<String>) -> Self {
         Self(message.into(), Usage::default())
     }
 
-    /// The failure message.
+    /// Returns the message.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.0
     }
 
-    /// Attach the spend that happened *before* this failure.
-    ///
-    /// A failing node has usually already spent something, and until this existed there was
-    /// nowhere to say so: [`Node::run_metered`] reports usage on its `Ok` arm only, so a
-    /// failure dropped the figure entirely.
-    ///
-    /// That was not merely an under-report. [`RetryNode`] retries a failed body, so a
-    /// subgraph that failed halfway and was retried three times spent three times over
-    /// while the parent's aggregate ceiling counted **zero**, a way around the budget that
-    /// widened with every retry.
+    /// Adds what the step had spent on a model before it failed. Otherwise this cost would be
+    /// missing from the limits of the workflow.
     #[must_use]
     pub fn with_usage(mut self, usage: Usage) -> Self {
         self.1 = usage;
         self
     }
 
-    /// What the node spent before it failed. Zero when nothing was reported.
+    /// Returns what the step had spent before it failed.
     #[must_use]
     pub fn usage(&self) -> Usage {
         self.1
     }
 }
 
-/// What the driver knows about the run a node is executing under.
-///
-/// A node used to receive only the state, so it had no way to learn whose run it was part of:
-/// [`GraphRunner::with_caller`](crate::graph::GraphRunner::with_caller) was given a
-/// [`Caller`], used it to stamp the audit trail, and stopped there. [`AgenticNode`] therefore
-/// fell back to `Caller::new(<node name>)`, which is constant across every execution because
-/// a node is built once and run per request, so the at-most-once ledger treated a thousand
-/// requests as one run, and a [`SpendLedger`](crate::ledger::SpendLedger) saw a run that never
-/// ended.
-///
-/// `#[non_exhaustive]`: this is what the driver knows, and drivers learn more over time.
+/// What a step can know about the run it belongs to. Your own [`Node`] receives it.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct NodeContext<'a> {
@@ -110,13 +86,13 @@ impl std::fmt::Debug for NodeContext<'_> {
 }
 
 impl<'a> NodeContext<'a> {
-    /// A context carrying no identity, what a node gets when the driver has none.
+    /// Creates one without a caller, for example for a test.
     #[must_use]
     pub fn anonymous() -> Self {
         Self::default()
     }
 
-    /// A context carrying the run's caller.
+    /// Creates one with a caller.
     #[must_use]
     pub fn for_caller(caller: Caller) -> Self {
         Self {
@@ -127,38 +103,30 @@ impl<'a> NodeContext<'a> {
         }
     }
 
-    /// Carry the run's [`SpendLedger`](crate::ledger::SpendLedger) as well, so a node that
-    /// drives a model is metered without being told about the ledger individually.
+    /// Adds the ledger of the run.
     #[must_use]
     pub fn with_spend_ledger(mut self, ledger: Arc<dyn crate::ledger::SpendLedger>) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
-    /// The caller this run is executing under, when the driver was given one.
+    /// Returns who the run acts for, if the runner was told.
     ///
-    /// A node written by a consumer may use this however it needs, **permissions included**:
-    /// acting under the run's authority is what a node is. [`AgenticNode`] deliberately takes
-    /// only the *identity* from it and never the permissions, see
-    /// [`AgenticNode::for_caller_from`] for why that asymmetry is the safe default and not an
-    /// oversight.
+    /// [`AgenticNode`] takes only the id, the realm and the principal from it, not the
+    /// permissions.
     #[must_use]
     pub fn caller(&self) -> Option<&Caller> {
         self.caller.as_ref()
     }
 
-    /// The run id, when there is one, the scope the at-most-once ledger keys on.
+    /// Returns the id of the run.
     #[must_use]
     pub fn run_id(&self) -> Option<&str> {
         self.caller.as_ref().map(Caller::run_id)
     }
 
-    /// Which nested graph this node is running inside, `None` at the top of a run,
-    /// otherwise the `/`-joined path of enclosing [`SubgraphNode`] names.
-    ///
-    /// A custom node writing records of its own should carry this onto them: `seq` is unique
-    /// per graph rather than per run, so without it a nested layer's rows cannot be told from
-    /// the parent's in a shared sink. See [`NodeRecord::scope`](crate::graph::NodeRecord).
+    /// Returns the names of the workflows around this step, such as `review/legal`. It is `None`
+    /// in the outer workflow. Write it into records of your own.
     #[must_use]
     pub fn scope(&self) -> Option<&str> {
         self.scope.as_deref()
@@ -169,11 +137,7 @@ impl<'a> NodeContext<'a> {
         self
     }
 
-    /// The run's audit sink, when the driver attached one.
-    ///
-    /// A node that runs a graph of its own, or writes records directly, should send them
-    /// here rather than nowhere. Stamp them with [`scope`](Self::scope), since `seq` is
-    /// unique per graph rather than per run.
+    /// Returns the place for records, if there is one.
     #[must_use]
     pub fn recorder(&self) -> Option<&'a dyn crate::graph::GraphRecorder> {
         self.recorder
@@ -184,11 +148,7 @@ impl<'a> NodeContext<'a> {
         self
     }
 
-    /// The run's spend ledger, when the driver attached one.
-    ///
-    /// A node with a ledger of its own uses that instead; this is the fallback, and it is
-    /// what lets a budget be attached once to the driver rather than to every node that
-    /// might spend.
+    /// Returns the ledger of the run, if there is one.
     #[must_use]
     pub fn spend_ledger(&self) -> Option<&Arc<dyn crate::ledger::SpendLedger>> {
         self.ledger.as_ref()
@@ -208,52 +168,37 @@ const DEFAULT_NODE_TIMEOUT: Duration = Duration::from_secs(300);
 /// making progress entirely.
 const CHILD_BUDGET_SLACK: Duration = Duration::from_secs(60);
 
-/// One async unit of work over the graph's [`GraphState`]. A node reads the state and
-/// returns an [`Update`](GraphState::Update); the graph folds it in via the reducer. A node
-/// must not assume it runs alone, on a fan-out several nodes run against the same input
-/// state concurrently, so a node reads, it does not mutate.
+/// A step of a workflow. Implement it if [`FnNode`] is not enough, for example to report what a
+/// step spent.
+///
+/// Several steps can run at the same time with the same state. A step reads it and returns an
+/// update.
 #[async_trait]
 pub trait Node<S: GraphState>: Send + Sync {
-    /// The node's unique name within the graph (what edges reference).
+    /// Returns the name that the connections use.
     fn name(&self) -> &str;
 
-    /// The ceiling on one execution of [`run`](Node::run), enforced with a timer by the
-    /// driver, the graph-layer mirror of [`Tool::timeout`](crate::tool::Tool::timeout).
-    /// Past it the node fails with a [`NodeError`] naming the elapse, and the run fails
-    /// fast through the same audited path as any other body error. Defaults to 300 s;
-    /// nodes that drive their own bounded child ([`AgenticNode`], [`SubgraphNode`])
-    /// override it with a ceiling derived from that child's budget, so the two layers
-    /// stay consistent by construction rather than by coincidence.
+    /// Returns how long the step may take. The default is 300 seconds. After that it fails.
     fn timeout(&self) -> Duration {
         DEFAULT_NODE_TIMEOUT
     }
 
-    /// Run the node against a snapshot of the state, producing an update.
+    /// Does the work and returns an update.
     ///
     /// # Errors
     ///
-    /// [`NodeError`] when the node's work fails; the graph run fails fast and the failure
-    /// is recorded in the audit trail.
+    /// Returns a [`NodeError`] if the step fails. The workflow then ends, and the record says
+    /// where.
     async fn run(&self, state: &S, context: &NodeContext) -> Result<S::Update, NodeError>;
 
-    /// Run the node and report what it **spent**, so the graph can bound aggregate cost.
+    /// Does the work and also returns what it spent on a model.
     ///
-    /// The default delegates to [`run`](Node::run) and reports nothing, which is the
-    /// truthful answer for a pure node: it makes no model calls and spends no tokens.
-    /// Nodes that drive a model, [`AgenticNode`], and any custom node that does, override
-    /// it, and only then can [`GraphBounds`] see their spend.
-    ///
-    /// Why this exists as a second method rather than a changed signature: `run` returning
-    /// only an update meant a graph had **no channel at all** for spend, so nothing could
-    /// aggregate it. `GraphBounds` bounds a run's *shape*, super-steps, visits, frontier
-    /// width, wall clock, and none of those can tell eight cheap nodes from eight nodes
-    /// each carrying a 200k-token context. That is the same argument the session bounds
-    /// make for a single loop, and it applies to a graph with more force, because a graph
-    /// is where per-node budgets multiply.
+    /// The default calls [`run`](Self::run) and reports nothing. Write your own if the step
+    /// calls a model. Otherwise the limits of the workflow do not see the cost.
     ///
     /// # Errors
     ///
-    /// Whatever [`run`](Node::run) returns.
+    /// Returns a [`NodeError`] if the step fails.
     async fn run_metered(
         &self,
         state: &S,
@@ -265,9 +210,7 @@ pub trait Node<S: GraphState>: Send + Sync {
     }
 }
 
-/// A node backed by an async closure `Fn(S) -> Future<Output = Result<Update, NodeError>>`.
-/// The closure receives an owned clone of the current state (so it can move it into the
-/// future without lifetime gymnastics).
+/// A step made from a function. The function receives a copy of the state.
 ///
 /// ```
 /// # use polarstrike_agentic::graph::{FnNode, GraphState, NodeError};
@@ -290,7 +233,7 @@ where
     F: Fn(S) -> Fut + Send + Sync,
     Fut: Future<Output = Result<S::Update, NodeError>> + Send,
 {
-    /// A node named `name` running `f`.
+    /// Creates a step with a name and a function.
     pub fn new(name: impl Into<String>, f: F) -> Self {
         Self {
             name: name.into(),
@@ -300,8 +243,7 @@ where
         }
     }
 
-    /// Override the body's ceiling (default 300 s). The closure is the one body the
-    /// framework cannot see inside, so the honest bound is the author's to declare.
+    /// Changes how long the step may take. The default is 300 seconds.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -349,12 +291,7 @@ type StateCaller<S> = Box<dyn Fn(&S) -> Caller + Send + Sync>;
 /// Folds a run's [`RunOutcome`] (and the state it saw) into a graph state update.
 type OutcomeMap<S, O> = Box<dyn Fn(RunOutcome<O>, &S) -> <S as GraphState>::Update + Send + Sync>;
 
-/// A whole [`AgenticSession`] running as a graph node, an *agentic run is a node*.
-///
-/// On each visit it builds a fresh session from the current state (instructions + question),
-/// drives it with a [`Runner`] against the node's provider and tools (so fencing, bounds,
-/// schema-validated conclusions, and, with a recorder attached, the nested run's own audit
-/// trail all still hold), then folds the [`RunOutcome`] into the graph state via your `map`.
+/// A step that runs a model with tools, as a session of its own with its own limits.
 ///
 /// ```no_run
 /// # use std::sync::Arc;
@@ -439,11 +376,11 @@ where
     Spec: FinishSpec + Clone + Send + Sync + 'static,
     Spec::Output: Send + 'static,
 {
-    /// A new agentic node. `question` builds the user turn from the state; `map` folds the
-    /// finished/stopped/failed [`RunOutcome`] into a state update. Add role text with
-    /// [`instructions_text`](Self::instructions_text), tools with
-    /// [`registry`](Self::registry), and nested-run audit with
-    /// [`with_recorder`](Self::with_recorder).
+    /// Creates a step that asks a model.
+    ///
+    /// `question` creates the question from the state. `map` turns the outcome into an update.
+    /// Give a run that stopped or failed an update of its own, or the workflow goes on as if
+    /// everything had worked.
     pub fn new(
         name: impl Into<String>,
         provider: Arc<dyn Provider>,
@@ -486,43 +423,12 @@ where
         }
     }
 
-    /// # What a node without one acts as
+    /// Sets who this step acts for, with permissions.
     ///
-    /// The run's **identity** when the driver has one, [`NodeContext`] carries the `Caller`
-    /// that [`GraphRunner::with_caller`](crate::graph::GraphRunner::with_caller) was given,
-    /// and `Caller::new(<node name>)` when it does not.
-    ///
-    /// The node name was the only answer available before `NodeContext` existed, and it is a
-    /// bad one: a node is built once and run per request, so a node-scoped id is a
-    /// **workflow-scoped** id, and two subsystems key on it. The node owns its
-    /// [`ToolRegistry`], whose at-most-once ledger keys on `(run_id, tool, input)` and lives
-    /// as long as the node does, so an [`Idempotency::Once`](crate::tool::Idempotency::Once)
-    /// effectful tool fired once for the *life of the node*, and every identical request after
-    /// the first was refused. A [`SpendLedger`](crate::ledger::SpendLedger) saw one run that
-    /// never ended. Give the runner a caller and both are correct without touching the node.
-    ///
-    /// **Identity, never authority.** The inherited caller carries the run id, realm and
-    /// principal and **no permissions**: a node with no caller of its own stays anonymous, so
-    /// every tool declaring a requirement is still refused. Letting permissions arrive because
-    /// a driver set a caller would weaken that quietly, and `STABILITY.md` reserves weakening a
-    /// security guarantee for a major version. Say it explicitly with this method or
-    /// [`for_caller_from`](Self::for_caller_from), one line, and visible in review.
-    ///
-    /// A node with no caller under a driver with none either is anonymous with the node name
-    /// as its run id, exactly as before; [`ToolRegistry::forget_run`](crate::tool::ToolRegistry::forget_run)
-    /// retires that id between runs.
-    ///
-    /// Declare whose authority this node acts under. Without it the node is anonymous and
-    /// every tool that declares a required permission is refused.
-    ///
-    /// # This fixes the run id for the life of the node
-    ///
-    /// `Caller::run_id` is what [`ToolRegistry`]'s at-most-once
-    /// ledger keys on, and a `Graph` is built once and run many times. A caller pinned here is
-    /// shared by **every** run of this node: the second run's identical effectful call
-    /// fingerprints the same as the first, is refused as a duplicate, and the model reads that
-    /// refusal as evidence and concludes, so an action that never happened is reported as
-    /// done. Use [`for_caller_from`](Self::for_caller_from) whenever a graph outlives a run.
+    /// Without it, the step takes the id, the realm and the principal of the run, but no
+    /// permissions. The value is the same for every run of the workflow. If the workflow is
+    /// built once and used often, use [`for_caller_from`](Self::for_caller_from), because an
+    /// effect that may happen once would otherwise happen only for the first run.
     #[must_use]
     pub fn for_caller(mut self, caller: Caller) -> Self {
         self.caller_label = format!("{caller:?}");
@@ -531,23 +437,10 @@ where
         self
     }
 
-    /// Derive the caller from the state, so each run carries its own identity.
+    /// Creates the caller of this step from the state.
     ///
-    /// **Usually you do not need this.** Give the driver the identity instead,
-    /// [`GraphRunner::with_caller`](crate::graph::GraphRunner::with_caller), and every node
-    /// without a caller of its own inherits the run id, realm and principal through
-    /// [`NodeContext`]. That is one call for the whole workflow rather than one per node, and
-    /// it is the same `Caller` the audit trail is already stamped with, so the trail and the
-    /// ledger cannot disagree.
-    ///
-    /// Reach for this when a node needs an identity **different** from the run's: a node that
-    /// must carry permissions the run's caller has and the inherited identity deliberately
-    /// does not, or one acting for a sub-realm. Put the identifier in the state and build the
-    /// `Caller` from it, exactly as `instructions` and `question` are built.
-    ///
-    /// Either way the point is the same: `Caller::run_id` scopes the at-most-once ledger, so
-    /// two runs sharing one run id share one ledger and the second run's containment is
-    /// refused as a repeat of the first's.
+    /// Use it when a step needs permissions. Keep the id of the run in the state, so that each
+    /// run has its own. If a step needs no permissions, [`GraphRunner::with_caller`] is enough.
     #[must_use]
     pub fn for_caller_from(mut self, f: impl Fn(&S) -> Caller + Send + Sync + 'static) -> Self {
         self.caller_label = "<derived from state>".to_string();
@@ -556,20 +449,11 @@ where
         self
     }
 
-    /// Set the role/contract text (the trusted top of the system prompt) from the state.
+    /// Creates the instructions for the model from the state.
     ///
-    /// **This lands in the system prompt, unfenced, and graph state is where a workflow's
-    /// untrusted material accumulates.** A prior node fetched a document, a subgraph folded a
-    /// tool result into the state, a router copied an alert payload across, and this closure
-    /// reads that state. Text that came from any of them belongs on the other side of the
-    /// fence, not at the top of the trusted tier.
-    ///
-    /// The session path has the same freedom and an obvious safe assembly for it, and it
-    /// works here unchanged: build the message with
-    /// [`GroundingBuilder`](crate::prompt::GroundingBuilder), which forces a
-    /// [`Provenance`](crate::content::Provenance) decision per section and fences the
-    /// evidence ones, then hand the result to
-    /// [`instructions_text`](Self::instructions_text), or return it from this closure:
+    /// The model trusts them. The state can contain text from outside that an earlier step
+    /// fetched, so put such text into the question with a
+    /// [`GroundingBuilder`](crate::prompt::GroundingBuilder).
     ///
     /// ```rust,ignore
     /// .instructions(|s: &Triage| {
@@ -579,17 +463,13 @@ where
     ///         .build()
     /// })
     /// ```
-    ///
-    /// Nothing here can decide it for you: a `String` carries no provenance, which is
-    /// precisely why `Provenance` is a type you are asked to name rather than a guess this
-    /// crate makes.
     #[must_use]
     pub fn instructions(mut self, f: impl Fn(&S) -> String + Send + Sync + 'static) -> Self {
         self.instructions = Box::new(f);
         self
     }
 
-    /// Set fixed role/contract text.
+    /// Sets fixed instructions for the model.
     #[must_use]
     pub fn instructions_text(mut self, text: impl Into<String>) -> Self {
         let text = text.into();
@@ -597,23 +477,14 @@ where
         self
     }
 
-    /// Give the nested run a tool registry.
+    /// Gives the model tools.
     #[must_use]
     pub fn registry(mut self, registry: ToolRegistry) -> Self {
         self.registry = Arc::new(registry);
         self
     }
 
-    /// Compact this node's transcript under a budget before each model call.
-    ///
-    /// [`Runner::with_context_strategy`](crate::runner::Runner::with_context_strategy) calls
-    /// this "required for long runs that accumulate evidence past the model's context
-    /// window", and a model-driven graph node is one of the two shapes in this crate that IS such a run, yet it
-    /// was reachable from both front doors and from neither nested shape. A run that cannot
-    /// compact does not degrade; it grows until the provider refuses the transcript.
-    ///
-    /// `Arc` rather than a borrow, because the node outlives any stack frame that
-    /// could lend one.
+    /// Shortens the conversation of this step when it grows too long.
     #[must_use]
     pub fn with_context_strategy(
         mut self,
@@ -623,84 +494,58 @@ where
         self
     }
 
-    /// Scan this node's own model output for injection markers.
-    ///
-    /// One of the sixteen defences, and until this method it could not be switched on for a
-    /// graph node at all: `execute` built its `SessionConfig` with the bounds and nothing
-    /// else, so a consumer who had configured scanning on their sessions silently lost it the
-    /// moment the same agent ran as a node. A defence unreachable on the path that spends the
-    /// most is not a defence that ships.
+    /// Looks for suspicious phrases in what the model of this step writes.
     #[must_use]
     pub fn with_output_scanner(mut self, scanner: crate::content::MarkerScanner) -> Self {
         self.output_scanner = Some(scanner);
         self
     }
 
-    /// Scan tool evidence entering this node's transcript for injection markers.
+    /// Looks for suspicious phrases in what the tools of this step return.
     #[must_use]
     pub fn with_evidence_scanner(mut self, scanner: crate::content::MarkerScanner) -> Self {
         self.evidence_scanner = Some(scanner);
         self
     }
 
-    /// Replace the fence this node wraps tool results in.
-    ///
-    /// A node on the default while the rest of a deployment uses a custom one is exactly the
-    /// wiring mistake `CompactionReport::unrecognized_fence` exists to catch, and the graph
-    /// had no way to keep the two in step.
+    /// Changes the markers around the tool results of this step.
     #[must_use]
     pub fn with_tool_result_fence(mut self, fence: crate::content::Fence) -> Self {
         self.tool_result_fence = Some(fence);
         self
     }
 
-    /// Replace the message this node's session sends when the tool budget is exhausted.
+    /// Changes the message that asks the model to conclude when it has used all its tool calls.
     #[must_use]
     pub fn with_budget_nudge(mut self, nudge: impl Into<String>) -> Self {
         self.budget_nudge = Some(nudge.into());
         self
     }
 
-    /// Stamp this node's step records with a prompt version, for the audit trail.
+    /// Writes the version of your prompt into the record of this step.
     #[must_use]
     pub fn with_prompt_version(mut self, version: impl Into<String>) -> Self {
         self.prompt_version = Some(version.into());
         self
     }
 
-    /// Replace the nested run's budget envelope.
+    /// Sets the limits of the run in this step.
     #[must_use]
     pub fn with_bounds(mut self, bounds: Bounds) -> Self {
         self.bounds = bounds;
         self
     }
 
-    /// Persist the nested run's step records too (so a delegated nested run's reasoning is
-    /// auditable, not just its result).
+    /// Stores what the model did in this step. The record of the workflow shows only that the
+    /// step ran.
     #[must_use]
     pub fn with_recorder(mut self, recorder: Arc<dyn Recorder>) -> Self {
         self.recorder = Some(recorder);
         self
     }
 
-    /// Meter this node's inner session against a
-    /// [`SpendLedger`](crate::ledger::SpendLedger), the only ceiling that outlives a run.
-    ///
-    /// **Usually you do not need this.** Attach the ledger to the driver instead,
-    /// [`GraphRunner::with_spend_ledger`](crate::graph::GraphRunner::with_spend_ledger), and
-    /// every node without one of its own is metered through [`NodeContext`], subgraphs
-    /// included. A `SpendLedger` is the only ceiling that outlives a run, so the run is the
-    /// right place to say it once; saying it per node meant a node anyone forgot spent
-    /// outside the budget, silently.
-    ///
-    /// Set it here to give one node a *different* ledger from the rest of the workflow, a
-    /// stricter budget for the expensive step, a separate meter for a third-party model. A
-    /// node's own ledger wins over the run's; the two are never both consulted, for the same
-    /// reason [`GraphBounds::pricing`](crate::graph::GraphBounds::pricing) makes pricing
-    /// exclusive.
-    ///
-    /// Each node's session is admitted and settled independently, so the ledger observes the
-    /// workflow's real total rather than one session's share of it.
+    /// Uses another ledger for this step than for the rest of the workflow. Usually
+    /// [`GraphRunner::with_spend_ledger`] is enough, because it covers all steps.
     #[must_use]
     pub fn with_spend_ledger(mut self, ledger: Arc<dyn crate::ledger::SpendLedger>) -> Self {
         self.ledger = Some(ledger);
@@ -914,10 +759,10 @@ type ResumeFrom<S, C> = Box<
         + Sync,
 >;
 
-/// A whole [`Graph`] running as a single node, composition and reuse. The subgraph runs
-/// over the *same* state type; by default it starts from a clone of the parent state, and on
-/// completion its final state is folded back into the parent via your `merge`. A subgraph
-/// that stops on a budget, fails, or hits an interrupt surfaces as a [`NodeError`].
+/// A step that runs a whole workflow.
+///
+/// If the inner workflow reaches a limit or fails, this step fails. If it waits for a person,
+/// this step fails too, unless you use [`on_interrupt`](Self::on_interrupt).
 pub struct SubgraphNode<S: GraphState, C: GraphState = S> {
     name: String,
     graph: Arc<Graph<C>>,
@@ -944,13 +789,10 @@ where
     S: GraphState,
     C: GraphState,
 {
-    /// A subgraph over its **own** state type, mapped in and out of the parent's.
+    /// Creates a step with a workflow that has its own type of state.
     ///
-    /// [`new`](SubgraphNode::new) requires the child to share the parent's exact state type
-    /// and `Update` enum, which forces every specialist's private fields into one struct
-    /// every team edits, the composition problem the type exists to solve, reintroduced by
-    /// its own signature. Here the child owns its state, `initial` projects the parent's
-    /// into it, and `merge` folds the result back:
+    /// `initial` creates its state from the outer one, and `merge` turns its result into an
+    /// update.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -1004,85 +846,40 @@ where
         }
     }
 
-    /// Replace the subgraph's budget envelope.
+    /// Sets the limits of the inner workflow.
     #[must_use]
     pub fn with_bounds(mut self, bounds: GraphBounds) -> Self {
         self.bounds = bounds;
         self
     }
 
-    /// Persist the subgraph's own node records through `recorder`.
-    ///
-    /// Without one the child's trail is not merely discarded, it is **unreachable**: the
-    /// child session buffers its records and is dropped inside this node, so unlike a
-    /// parent run, whose unrecorded entries at least ride into `GraphCheckpoint`'s pending
-    /// list, nothing survives the call. The parent's trail says the subgraph node ran and
-    /// how long it took; what happened *inside* it exists nowhere.
-    ///
-    /// That is the wrong default for a workflow that has to be reviewable, and it is the
-    /// same silence [`AgenticNode::with_recorder`] exists to break. Attach one at both
-    /// layers when the composition itself is what an auditor needs to see.
-    ///
-    /// **The same sink can serve both layers.** It could not before: `seq` is unique per
-    /// graph rather than per run, so the parent and the child each wrote a `seq` 1, and the
-    /// `__graph__` notes closing them were identical in every field, same run, same seq,
-    /// same node, same kind. Records now carry
-    /// [`scope`](crate::graph::NodeRecord::scope), naming the subgraph path they were
-    /// written inside, so `(run_id, scope, seq)` identifies one row.
+    /// Stores the record of the inner workflow in another place. Without it, it goes to the
+    /// recorder of the outer one.
     #[must_use]
     pub fn with_recorder(mut self, recorder: Arc<dyn crate::graph::GraphRecorder>) -> Self {
         self.recorder = Some(recorder);
         self
     }
 
-    /// Stamp the child graph's node records with the run's identity.
-    ///
-    /// Without it a nested workflow's trail carries **no identity at all** while the parent's
-    /// does: `run_id`, `realm` and `principal` stopped at the subgraph boundary, so the
-    /// child's records could not be joined to the run that caused them, or to each other
-    /// across two runs of the same subgraph, since `seq` restarts at 1.
-    ///
-    /// Pass the same [`Caller`] the parent graph's
-    /// [`GraphRunner`] was given, and the whole nested trail joins
-    /// on one key.
+    /// Sets who the inner workflow acts for. Without it, it takes the caller of the outer one.
     #[must_use]
     pub fn for_caller(mut self, caller: Caller) -> Self {
         self.caller = Some(caller);
         self
     }
 
-    /// Meter the child graph against a [`SpendLedger`](crate::ledger::SpendLedger) of its own.
-    ///
-    /// **Usually you do not need this.** A subgraph inherits the run's ledger through
-    /// [`NodeContext`], a nested workflow is where a graph's spend concentrates, so a budget
-    /// that stopped at this boundary would meter the shallow half of a run and none of the
-    /// deep half.
-    ///
-    /// Set it to give the nested workflow a *different* budget from its parent: a stricter
-    /// ceiling on a subgraph that calls an expensive model, or a separate meter for one that
-    /// runs on a third party's account. This wins over the inherited one; the two are never
-    /// both consulted.
+    /// Uses another ledger for the inner workflow. Without it, it uses the one of the outer
+    /// workflow.
     #[must_use]
     pub fn with_spend_ledger(mut self, ledger: Arc<dyn crate::ledger::SpendLedger>) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
-    /// Turn a paused subgraph into a parent update instead of a node failure.
+    /// Turns the pause of the inner workflow into an update.
     ///
-    /// Without this a subgraph containing an approval gate **cannot be composed at all**:
-    /// its interrupt becomes a `NodeError` and kills the parent run, so a workflow with a
-    /// human step is the one kind that cannot be reused inside a larger workflow, in a
-    /// primitive whose entire purpose is composition and reuse.
-    ///
-    /// The child's checkpoint is handed to you as ordinary data. Put it in the parent's
-    /// state and it rides in the parent's own checkpoint for free, no nested wire format,
-    /// because a parent state is already serialized. What happens next is then the
-    /// topology's decision rather than this type's: pause the parent too with
-    /// `interrupt_before` on the next node, route somewhere else, or park it for later.
-    ///
-    /// Pair it with [`resuming_from`](SubgraphNode::resuming_from), which is how the stored
-    /// checkpoint gets back in.
+    /// Keep the checkpoint in the outer state. It is then stored with it. Give it back later
+    /// with [`resuming_from`](Self::resuming_from).
     #[must_use]
     pub fn on_interrupt(
         mut self,
@@ -1095,17 +892,11 @@ where
         self
     }
 
-    /// Resume the subgraph from a checkpoint carried in the parent state, injecting the
-    /// human's decision on the way in.
+    /// Continues the inner workflow from a checkpoint in the outer state, with a decision if
+    /// there is one.
     ///
-    /// Returning `None` starts the child fresh, which is the ordinary case. Returning a
-    /// checkpoint continues the child exactly where it paused, the other half of
-    /// [`on_interrupt`](SubgraphNode::on_interrupt).
-    ///
-    /// A decision is only injectable into a child that is actually awaiting one; supplying
-    /// one for a checkpoint that is not paused is an error rather than a silent no-op,
-    /// because a decision that vanished would leave a human believing they had approved
-    /// something.
+    /// Return `None` to start it from the beginning. A decision for a checkpoint that does not
+    /// wait for one is an error, so that no approval is lost unnoticed.
     #[must_use]
     pub fn resuming_from(
         mut self,
@@ -1123,12 +914,8 @@ impl<S> SubgraphNode<S, S>
 where
     S: GraphState + Serialize + DeserializeOwned,
 {
-    /// A subgraph node named `name` running `graph`; `merge` folds the subgraph's final
-    /// state into a parent update. By default the subgraph starts from a clone of the parent
-    /// state, override with [`initial`](Self::initial).
-    ///
-    /// The child shares the parent's state type here. For a child with its own state, use
-    /// [`mapped`](SubgraphNode::mapped).
+    /// Creates a step with a workflow that has the same type of state. It starts with a copy of
+    /// the outer state, and `merge` turns its result into an update.
     pub fn new(
         name: impl Into<String>,
         graph: Arc<Graph<S>>,
@@ -1148,7 +935,7 @@ where
         }
     }
 
-    /// Build the subgraph's initial state from the parent state (default: clone the parent).
+    /// Changes the state with which the inner workflow starts.
     #[must_use]
     pub fn initial(mut self, f: impl Fn(&S) -> S + Send + Sync + 'static) -> Self {
         self.initial = Box::new(f);
@@ -1302,22 +1089,13 @@ where
     }
 }
 
-/// A retrying wrapper over any [`Node`], the graph-layer sibling of
-/// [`RetryProvider`](crate::provider::retry::RetryProvider), following the same decorator
-/// shape: the policy lives where the graph is constructed, visibly, and the driver stays
-/// simple. Without it, one transient failure in one body kills an entire checkpointed run,
-/// because a node error fails a graph fast by design.
+/// Runs a step again when it fails.
 ///
-/// [`NodeError`] carries no transient/permanent distinction, so **every** failure is
-/// retried, including an attempt that outlives the wrapped node's own
-/// [`timeout`](Node::timeout), which is enforced per attempt here so one stall cannot
-/// spend the whole retry budget. Attach the wrapper only where a retry can plausibly
-/// change the answer; a deterministic bug simply fails `1 + max_retries` times. The
-/// backoff curve is [`crate::provider::retry::backoff_delay`], shared with
-/// the provider layer so the two wires cannot drift.
+/// Every error is repeated, also one that will never go away. Each attempt has the full time
+/// limit of the step. The name stays the one of the wrapped step, so the connections do not
+/// change.
 ///
-/// The wrapper answers with the wrapped node's [`name`](Node::name): a decorator is not a
-/// node of its own, and existing edges keep wiring unchanged.
+/// Wrap only steps that can safely run twice.
 pub struct RetryNode<S: GraphState> {
     inner: Arc<dyn Node<S>>,
     max_retries: u32,
@@ -1335,8 +1113,8 @@ impl<S: GraphState> std::fmt::Debug for RetryNode<S> {
 }
 
 impl<S: GraphState> RetryNode<S> {
-    /// Wrap `inner` with the same defaults as the provider-layer retry: 3 retries, 500 ms
-    /// base delay (doubling, capped at 16× the base).
+    /// Wraps a step. Up to 3 more attempts, the first after 500 milliseconds, then twice as long
+    /// each time.
     pub fn new(inner: impl Node<S> + 'static) -> Self {
         Self {
             inner: Arc::new(inner),
@@ -1345,14 +1123,14 @@ impl<S: GraphState> RetryNode<S> {
         }
     }
 
-    /// Override the retry count.
+    /// Changes how many more attempts there are.
     #[must_use]
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
         self
     }
 
-    /// Override the base backoff delay.
+    /// Changes how long the first wait is.
     #[must_use]
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
@@ -1450,17 +1228,10 @@ impl<S: GraphState> Node<S> for RetryNode<S> {
     }
 }
 
-/// A primary/fallback pair over any two [`Node`]s, the graph-layer sibling of
-/// [`FallbackProvider`](crate::provider::fallback::FallbackProvider) and the other half of
-/// the visible-failure-policy decorators beside [`RetryNode`]. The primary runs first; on
-/// ANY failure, including outliving its own [`timeout`](Node::timeout), enforced per body
-/// here so a hung primary still yields its turn, the fallback runs against the same state
-/// snapshot. When both fail, the error names both failures so neither is buried.
+/// Runs a second step when the first one fails or takes too long.
 ///
-/// The pair carries its **own** name: either body may serve, so naming it after the
-/// primary would put the wrong body on the audit trail. A served fallback is not itself
-/// distinguished in the graph's records, the policy is visible at construction; wire two
-/// nodes behind a conditional edge instead when the trail must show which body served.
+/// It has a name of its own. The record does not say which of the two ran, so write that into
+/// the state if it matters. If both fail, the error contains both reasons.
 pub struct FallbackNode<S: GraphState> {
     name: String,
     primary: Arc<dyn Node<S>>,
@@ -1478,7 +1249,7 @@ impl<S: GraphState> std::fmt::Debug for FallbackNode<S> {
 }
 
 impl<S: GraphState> FallbackNode<S> {
-    /// A pair named `name`: `primary` first, `fallback` on any primary failure.
+    /// Creates a step from a preferred one and one for the case that it fails.
     pub fn new(
         name: impl Into<String>,
         primary: impl Node<S> + 'static,

@@ -4,7 +4,7 @@ What this crate promises not to break, what it explicitly does not cover, and, t
 matters, **the mechanism that enforces each promise**. A stability policy nobody can verify is
 a wish. Every guarantee below names the check that fails when it is violated.
 
-## Status: `1.0.0`
+## Status: `1.0.1`
 
 The promises below are **in force from this version**, and were first made at `0.2.0`, that
 is the baseline every later version is measured against. Read it honestly: the crate is not on

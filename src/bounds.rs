@@ -1,35 +1,8 @@
-//! Hard budgets: every session runs bounded, and exhaustion is an honest outcome.
+//! The limits of a run, what models cost, and why a run stopped.
 //!
-//! Each ceiling closes a different runaway:
-//!
-//! | Ceiling | Bounds what | On exhaustion |
-//! |---|---|---|
-//! | [`max_model_rounds`](Bounds::max_model_rounds) | model calls | stop |
-//! | [`max_tool_invocations`](Bounds::max_tool_invocations) | tool calls | **nudge**, then the model may still finish |
-//! | [`max_repairs`](Bounds::max_repairs) | protocol violations | stop |
-//! | [`wall_clock`](Bounds::wall_clock) | elapsed time | stop |
-//! | [`max_steps`](Bounds::max_steps) | audit-trail growth | stop |
-//! | [`max_reply_bytes`](Bounds::max_reply_bytes) | one model reply's size | **violation** → bounded repair |
-//! | [`max_total_tokens`](Bounds::max_total_tokens) | cumulative tokens | stop |
-//! | [`max_cost_micros`](Bounds::max_cost_micros) | cumulative spend | stop |
-//!
-//! Round and tool ceilings bound the *shape* of a run; the token and cost ceilings bound
-//! its *bill*. They are not redundant: eight rounds of a 200k-token context is a very
-//! different invoice from eight rounds of a short one, and only the token ceiling sees the
-//! difference.
-//!
-//! **Cost enforcement requires declared [`Pricing`].** The framework cannot know what a
-//! model costs, so with the default (free) [`PricingTable`] the accrued cost is zero and
-//! [`max_cost_micros`](Bounds::max_cost_micros) never fires. That is stated plainly rather
-//! than hidden behind a plausible default, because a budget that silently does not apply is
-//! worse than no budget at all. Token bounding always applies.
-//!
-//! **Cost accrues at the rate of the model each reply reports serving it**, not the model
-//! the configuration names: a fallback chain or a gateway remap changes the server mid-run,
-//! and billing the configured rate would misprice every round after the switch. A served
-//! model with no entry in the [`PricingTable`] bills at the table's required default,
-//! failing *closed* to a real rate, because failing open to zero would switch the cost
-//! ceiling off exactly when a fallback springs an unpriced model on the run.
+//! Every run has limits, even if you set none. Start with `Bounds::default()`. A limit on cost
+//! works only if you declare prices, because the framework cannot know what a model costs. The
+//! limit on tokens always works.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,56 +10,35 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// What one model's tokens cost, in micro-units of currency (1/1,000,000 of a unit,
-/// millionths of a dollar, so `10_000` is one US cent) per 1,000 tokens.
-///
-/// Rates are per 1,000 tokens because that is how every vendor publishes them, and the
-/// unit is micro-currency because per-token prices are far below the precision of an
-/// integer cent and floating-point money in a budget check is a defect waiting to happen.
+/// What one model costs, in millionths of your currency. A value of 10,000 is one cent.
 ///
 /// ```
 /// use polarstrike_agentic::bounds::Pricing;
 ///
-/// // $2.50 per 1M prompt tokens, $10.00 per 1M completion tokens.
+/// // 2.50 per million sent tokens, 10.00 per million received tokens.
 /// let pricing = Pricing::per_million(2_500_000, 10_000_000);
-/// // 1,000 prompt + 1,000 completion tokens.
+/// // 1,000 tokens sent and 1,000 received.
 /// assert_eq!(pricing.cost_micros(1_000, 1_000), 2_500 + 10_000);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pricing {
-    /// Micro-currency per 1,000 prompt tokens.
+    /// The price of 1,000 sent tokens.
     pub prompt_micros_per_1k: u64,
-    /// Micro-currency per 1,000 completion tokens.
+    /// The price of 1,000 received tokens.
     pub completion_micros_per_1k: u64,
-    /// Micro-currency per 1,000 prompt tokens **served from the provider's prompt cache**.
-    ///
-    /// `None`, the default, bills a cache read at the full
-    /// [`prompt_micros_per_1k`](Self::prompt_micros_per_1k) rate. That is deliberately the
-    /// expensive reading. A rate this crate guessed too low would let a run overspend a
-    /// ceiling it was told to respect; billing a discount nobody declared is the one error
-    /// that costs real money. Declare the discount with
-    /// [`with_cache_rates`](Self::with_cache_rates), or, for the ratios Anthropic
-    /// publishes, [`with_anthropic_cache_rates`](Self::with_anthropic_cache_rates).
-    ///
-    /// Skipped when unset rather than written as `null`, so a pricing policy stored before
-    /// cache rates existed round-trips through this version byte-identically.
+    /// The price of 1,000 tokens that the provider read from its cache. Without a value the
+    /// normal price applies, so a run can look more expensive than it was, never cheaper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_micros_per_1k: Option<u64>,
-    /// Micro-currency per 1,000 prompt tokens **written to** the provider's prompt cache.
-    ///
-    /// A cache write typically costs *more* than an ordinary prompt token (Anthropic
-    /// charges a 25% premium for a 5-minute entry). `None` bills at the plain prompt rate,
-    /// which here under-bills rather than over-bills, the asymmetry is unavoidable, and
-    /// it is why the write rate is worth declaring even though the read rate is the one
-    /// that saves money.
-    ///
-    /// Skipped when unset, as [`cache_read_micros_per_1k`](Self::cache_read_micros_per_1k).
+    /// The price of 1,000 tokens that the provider stored in its cache. Without a value the
+    /// normal price applies. Many providers charge more than that, so set it if you use a prompt
+    /// cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_micros_per_1k: Option<u64>,
 }
 
 impl Pricing {
-    /// Free: the default. Accrued cost is always zero, so a cost ceiling never fires.
+    /// No cost at all. This is the default, and with it a limit on cost never stops a run.
     pub const FREE: Self = Self {
         prompt_micros_per_1k: 0,
         completion_micros_per_1k: 0,
@@ -94,7 +46,7 @@ impl Pricing {
         cache_write_micros_per_1k: None,
     };
 
-    /// Pricing from per-1,000-token rates.
+    /// Creates prices per 1,000 tokens: sent, then received.
     #[must_use]
     pub const fn per_1k(prompt_micros: u64, completion_micros: u64) -> Self {
         Self {
@@ -105,7 +57,8 @@ impl Pricing {
         }
     }
 
-    /// Pricing from the per-1,000,000-token rates vendors publish.
+    /// Creates prices per million tokens, the way most price lists show them: sent, then
+    /// received.
     #[must_use]
     pub const fn per_million(prompt_micros: u64, completion_micros: u64) -> Self {
         Self {
@@ -116,7 +69,8 @@ impl Pricing {
         }
     }
 
-    /// Declare what prompt-cache reads and writes cost, per 1,000 tokens.
+    /// Sets the prices per 1,000 tokens for reading from the cache of the provider and for
+    /// writing to it.
     #[must_use]
     pub const fn with_cache_rates(mut self, read_micros: u64, write_micros: u64) -> Self {
         self.cache_read_micros_per_1k = Some(read_micros);
@@ -124,17 +78,15 @@ impl Pricing {
         self
     }
 
-    /// Apply the cache ratios Anthropic publishes: a read costs a **tenth** of a prompt
-    /// token, a write to a 5-minute entry costs **1.25×** one.
+    /// Sets the cache prices in the ratio Anthropic publishes: reading costs a tenth of a sent
+    /// token, writing costs 1.25 times as much.
     ///
-    /// A convenience over [`with_cache_rates`](Self::with_cache_rates), derived from this
-    /// pricing's own prompt rate, not a claim about any particular model's list price,
-    /// and not applied for you. Verify it against the rate card you are billed under.
+    /// Compare this with your own price list.
     ///
     /// ```
     /// use polarstrike_agentic::bounds::Pricing;
     ///
-    /// // $3.00 per 1M prompt tokens → $0.30 per 1M cached, $3.75 per 1M written.
+    /// // 3.00 per million sent tokens, so 0.30 read from the cache and 3.75 written to it.
     /// let pricing = Pricing::per_million(3_000_000, 15_000_000).with_anthropic_cache_rates();
     /// assert_eq!(pricing.cache_read_micros_per_1k, Some(300));
     /// assert_eq!(pricing.cache_write_micros_per_1k, Some(3_750));
@@ -149,7 +101,8 @@ impl Pricing {
         self
     }
 
-    /// The rate a cache **read** bills at: the declared one, or the prompt rate.
+    /// Returns the price for reading from the cache that is really used. It is the normal price
+    /// if you did not set one.
     #[must_use]
     pub const fn effective_cache_read_micros_per_1k(&self) -> u64 {
         match self.cache_read_micros_per_1k {
@@ -158,7 +111,8 @@ impl Pricing {
         }
     }
 
-    /// The rate a cache **write** bills at: the declared one, or the prompt rate.
+    /// Returns the price for writing to the cache that is really used. It is the normal price if
+    /// you did not set one.
     #[must_use]
     pub const fn effective_cache_write_micros_per_1k(&self) -> u64 {
         match self.cache_write_micros_per_1k {
@@ -167,25 +121,17 @@ impl Pricing {
         }
     }
 
-    /// The cost of `prompt_tokens` + `completion_tokens`, in micro-currency.
-    ///
-    /// Saturating throughout: a budget check must never wrap or panic on an absurd token
-    /// count reported by a misbehaving endpoint.
-    ///
-    /// Prompt-cache traffic bills through
-    /// [`cost_micros_cached`](Self::cost_micros_cached); this entry point prices a round
-    /// that used no cache, and is equivalent to passing it two zeroes.
+    /// Calculates what a call costs. A count that is far too large gives the highest possible
+    /// value and never an error.
     #[must_use]
     pub const fn cost_micros(&self, prompt_tokens: u64, completion_tokens: u64) -> u64 {
         self.cost_micros_cached(prompt_tokens, completion_tokens, 0, 0)
     }
 
-    /// The cost of one round including its prompt-cache traffic, in micro-currency.
+    /// Calculates what a call costs, including the cache of the provider.
     ///
-    /// `cache_read_tokens` and `cache_write_tokens` are the counts the provider reports
-    /// *alongside*, never inside, its ordinary prompt count, which is why they are
-    /// summed rather than subtracted. Saturating throughout, as
-    /// [`cost_micros`](Self::cost_micros).
+    /// The tokens of the cache are added to the sent tokens, because providers report them
+    /// separately.
     #[must_use]
     pub const fn cost_micros_cached(
         &self,
@@ -206,11 +152,7 @@ impl Pricing {
             .saturating_add(write)
     }
 
-    /// Whether any rate is set. `false` means [`cost_micros`](Self::cost_micros) is always
-    /// zero and a cost ceiling cannot fire.
-    ///
-    /// A declared cache rate counts: pricing that bills only cached traffic is still
-    /// pricing, and reporting it free would disable the ceiling for a run that spends.
+    /// Returns `true` if every price is zero. Then a limit on cost cannot stop a run.
     #[must_use]
     pub const fn is_free(&self) -> bool {
         self.prompt_micros_per_1k == 0
@@ -220,40 +162,29 @@ impl Pricing {
     }
 }
 
-/// Per-model rates over a required default: what each model a session may end up served
-/// by costs, keyed by the model id replies report.
+/// Prices for several models, and one for every model you did not list.
 ///
-/// One session is not always one model, a fallback chain or a gateway remap changes the
-/// server mid-run, so a single rate misprices every round after a switch. The key is the
-/// model id *alone*, not a provider/model pair, because provider labels barely
-/// discriminate: every OpenAI-compatible endpoint stamps the same provider name, and the
-/// model id is the one value that actually distinguishes a cheap primary from an
-/// expensive secondary.
-///
-/// The default is required by construction (the field always exists), so an unpriced
-/// model can only ever bill at a *declared* rate, never silently at zero.
-///
-/// # Examples
+/// You need it when a run can switch models. You pay for the model that answered, not for the
+/// one you asked for. Use your highest price as the default, so that an unexpected model never
+/// looks cheap.
 ///
 /// ```
 /// use polarstrike_agentic::bounds::{Pricing, PricingTable};
 ///
-/// // Micro-currency per million tokens: prompt, then completion.
+/// // Millionths of your currency per million tokens: sent, then received.
 /// let table = PricingTable::flat(Pricing::per_million(3_000_000, 15_000_000))
 ///     .with_model("small-model", Pricing::per_million(250_000, 1_250_000));
 ///
 /// assert_eq!(table.rate_for(Some("small-model")).cost_micros(1_000_000, 0), 250_000);
-/// // A model nobody priced bills at the default, never at zero.
+/// // A model without a price of its own gets the default, never zero.
 /// assert_eq!(table.rate_for(Some("swapped-by-a-gateway")).cost_micros(1_000_000, 0), 3_000_000);
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "PricingTableRepr")]
 pub struct PricingTable {
-    /// The rate applied when the served model has no dedicated entry, including when
-    /// the reply reported no model at all.
+    /// The price of every model that is not listed.
     pub default: Pricing,
-    /// Rates for specific models, keyed by the model id replies report (which may be a
-    /// model the configuration never named).
+    /// The listed prices, by the name of the model in its replies.
     pub by_model: BTreeMap<String, Pricing>,
 }
 
@@ -285,15 +216,13 @@ impl From<PricingTableRepr> for PricingTable {
 }
 
 impl PricingTable {
-    /// Every model free, the default. Cost accrual is disabled, so a cost ceiling
-    /// cannot fire (see the module docs on why that is stated rather than papered over).
+    /// Everything is free. This is the default.
     pub const FREE: Self = Self {
         default: Pricing::FREE,
         by_model: BTreeMap::new(),
     };
 
-    /// A table with only a default: every model bills at `rate`. This is the shape the
-    /// single-rate [`Bounds::with_pricing`] API produces.
+    /// Creates a table in which every model has the same price.
     #[must_use]
     pub const fn flat(rate: Pricing) -> Self {
         Self {
@@ -302,18 +231,15 @@ impl PricingTable {
         }
     }
 
-    /// Add or replace the rate for one model id, as replies report it.
+    /// Adds the price of one model, or replaces it. Use the name the provider reports in its
+    /// replies.
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>, rate: Pricing) -> Self {
         self.by_model.insert(model.into(), rate);
         self
     }
 
-    /// The rate for the model a reply reported. An unknown id, and a reply that
-    /// reported no model at all, bills at the default: failing closed to a real rate,
-    /// because failing open to zero would disable the cost ceiling exactly when a
-    /// fallback or gateway remap serves a model nobody priced, which is the one moment
-    /// the ceiling exists for.
+    /// Returns the price of a model. An unknown name gets the default, and so does `None`.
     #[must_use]
     pub fn rate_for(&self, model: Option<&str>) -> Pricing {
         model
@@ -321,69 +247,48 @@ impl PricingTable {
             .unwrap_or(self.default)
     }
 
-    /// Whether *every* rate in the table is free, no round can accrue cost, so a cost
-    /// ceiling cannot fire. A free default with a priced override is not free.
+    /// Returns `true` if the default and every listed price are zero.
     #[must_use]
     pub fn is_free(&self) -> bool {
         self.default.is_free() && self.by_model.values().all(Pricing::is_free)
     }
 }
 
-/// The budget envelope for one session. Defaults are production-proven values from the
-/// framework's first consumer (a SOC investigation engine), conservative enough for an
-/// autonomous security workload, loose enough for real multi-step reasoning.
+/// The limits of one run. Start from `Bounds::default()` and change what you need.
 ///
-/// Every field has a `with_*` builder, so configuration composes from
-/// `Bounds::default()` without a struct literal, a future ceiling is then an additive
-/// change for every consumer instead of a source break. The fields stay `pub` (and the
-/// struct exhaustive) on purpose: bounds are plain data, and a consumer that writes a
-/// full literal is opting into a compile error when the envelope grows.
+/// A limit of zero on model calls, time, tokens or cost stops the run before the first model
+/// call. Tokens and cost can go over their limit by the call that was already running, never by
+/// a second one.
+///
+/// If you write down every field in your own code, a limit added in a later version does not
+/// compile until you choose a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bounds {
-    /// Maximum model calls before the session stops.
+    /// How many times the model may be called. Default: 8.
     pub max_model_rounds: u32,
-    /// Maximum tool invocations; past this the session nudges the model to finish with
-    /// the evidence it already has (it does not stop, finishing is still possible).
+    /// How many tools may run. Default: 5. After that the model is asked to conclude.
     pub max_tool_invocations: u32,
-    /// Maximum protocol-violation repairs before the session stops.
+    /// How many replies may have the wrong form. Default: 2.
     pub max_repairs: u32,
-    /// Wall-clock ceiling for the whole session.
+    /// How long the run may work. Default: 120 seconds.
     pub wall_clock: Duration,
-    /// Maximum recorded steps (growth bound: a pathological loop cannot unbound the
-    /// audit trail).
+    /// How many steps the run may record. Default: 40.
     pub max_steps: u32,
-    /// Byte cap on any single tool result entering the prompt; over-cap payloads are
-    /// replaced by an explicit truncation marker, never silently clipped.
+    /// How large one tool result may be. Default: 2,000 bytes. A larger one is replaced by a
+    /// marked preview.
     pub tool_result_cap_bytes: usize,
-    /// Byte cap on one model reply entering the session (default 32 MiB, mirroring the
-    /// transport's response cap). An over-cap reply is a **protocol violation** routed
-    /// through bounded repair, never a truncation. Truncation would be worse than
-    /// refusal: a clipped reply can still parse, and parse to a *different* action than
-    /// the model produced (a cut-off JSON string can close early and change the tool or
-    /// its input), silently swapping the dispatched action. Refusing keeps the failure
-    /// honest, and repeated violations exhaust [`max_repairs`](Bounds::max_repairs)
-    /// and stop the session.
+    /// How large one reply may be. Default: 32 MiB. A larger one is refused like a reply in the
+    /// wrong form. It is not cut, because half a reply can mean something else.
     #[serde(default = "default_max_reply_bytes")]
     pub max_reply_bytes: usize,
-    /// Cumulative prompt + completion tokens across the whole session. Reaching it stops
-    /// the session with [`StopReason::TokenBudgetExhausted`].
-    ///
-    /// This is the ceiling that bounds the *bill* rather than the *shape*: a per-call
-    /// `ChatParams::max_tokens` (client ring) caps one completion and says
-    /// nothing about a loop that makes eight of them over a growing transcript.
+    /// How many tokens the run may use, sent and received. Default: 250,000.
     #[serde(default = "default_max_total_tokens")]
     pub max_total_tokens: u64,
-    /// Cumulative spend ceiling in micro-currency. Reaching it stops the session with
-    /// [`StopReason::CostBudgetExhausted`].
-    ///
-    /// **Only enforceable when [`pricing`](Bounds::pricing) is declared**, with the
-    /// default free table the accrued cost is zero and this never fires.
+    /// What the run may cost, in millionths of your currency. Default: 5,000,000, which is 5.00.
+    /// It needs prices.
     #[serde(default = "default_max_cost_micros")]
     pub max_cost_micros: u64,
-    /// What the models serving this session cost: per-model rates over a required
-    /// default, resolved per round by the model id each reply reports. Defaults to
-    /// [`PricingTable::FREE`], which disables cost accrual and therefore cost
-    /// enforcement.
+    /// What the models cost. Default: free.
     #[serde(default)]
     pub pricing: PricingTable,
 }
@@ -426,111 +331,117 @@ impl Default for Bounds {
 }
 
 impl Bounds {
-    /// Whether the cost ceiling can actually fire.
+    /// Returns `true` if the limit on cost can stop a run. It cannot if no price is set.
     ///
-    /// `false` means [`max_cost_micros`](Bounds::max_cost_micros) is inert: with
-    /// [`PricingTable::FREE`], the default, every round accrues zero cost, so the ceiling
-    /// never fires however low it is set. A ceiling that cannot fire looks exactly like one
-    /// that has not fired yet, which is the whole reason this is worth asking rather than
-    /// assuming. The token ceiling always applies and is the one to set when you have no
-    /// rates.
-    ///
-    /// The doc on `max_cost_micros` has always said as much in prose. Its graph twin,
-    /// `GraphBounds::cost_ceiling_is_enforceable`,
-    /// gained the predicate first and this did not, the same one-side-of-two asymmetry that
-    /// predicate exists to expose.
+    /// Ask this in a test. A limit that cannot work looks the same as one that was not reached.
     #[must_use]
     pub fn cost_ceiling_is_enforceable(&self) -> bool {
         !self.pricing.is_free()
     }
 
-    /// Replace the model-round ceiling.
+    /// Limits how many times the model is called. Invalid replies count too. The run stops with
+    /// [`StopReason::RoundsExhausted`].
+    ///
+    /// Raise it when a task needs several lookups that depend on each other.
     #[must_use]
     pub const fn with_max_model_rounds(mut self, rounds: u32) -> Self {
         self.max_model_rounds = rounds;
         self
     }
 
-    /// Replace the tool-invocation budget (past it the session nudges, not stops).
+    /// Limits how many tools may run. The run does not stop here. The model is asked to conclude
+    /// with what it has.
+    ///
+    /// If one reply asks for more tools than are left, the first ones run, and the model is told
+    /// which ones did not.
     #[must_use]
     pub const fn with_max_tool_invocations(mut self, invocations: u32) -> Self {
         self.max_tool_invocations = invocations;
         self
     }
 
-    /// Replace the protocol-repair ceiling.
+    /// Limits how often the model may send a reply again because it had the wrong form. The
+    /// count covers the whole run. The run stops with [`StopReason::RepairsExhausted`].
+    ///
+    /// With 0, the first invalid reply ends the run.
     #[must_use]
     pub const fn with_max_repairs(mut self, repairs: u32) -> Self {
         self.max_repairs = repairs;
         self
     }
 
-    /// Replace the wall-clock ceiling for the whole session.
+    /// Limits how long the run may work. The run stops with [`StopReason::WallClockExceeded`].
+    ///
+    /// Set it below the time that your own caller is willing to wait.
     #[must_use]
     pub const fn with_wall_clock(mut self, wall_clock: Duration) -> Self {
         self.wall_clock = wall_clock;
         self
     }
 
-    /// Replace the recorded-step cap.
+    /// Limits how many steps the run may record. The run stops with
+    /// [`StopReason::StepCapReached`].
+    ///
+    /// Raise it together with the limits on model and tool calls.
     #[must_use]
     pub const fn with_max_steps(mut self, steps: u32) -> Self {
         self.max_steps = steps;
         self
     }
 
-    /// Replace the per-tool-result byte cap (see
-    /// [`tool_result_cap_bytes`](Bounds::tool_result_cap_bytes)).
+    /// Limits the size of one tool result. A larger one is replaced by a marked preview, so the
+    /// model knows that something is missing.
     #[must_use]
     pub const fn with_tool_result_cap_bytes(mut self, bytes: usize) -> Self {
         self.tool_result_cap_bytes = bytes;
         self
     }
 
-    /// Declare the default rate, what every model bills at unless
-    /// [`with_model_pricing`](Bounds::with_model_pricing) names it, enabling cost
-    /// accrual and the [`max_cost_micros`](Bounds::max_cost_micros) ceiling. Per-model
-    /// overrides already on the table are kept, so this composes with
-    /// `with_model_pricing` in either order.
+    /// Sets the price for every model that has no price of its own. The limit on cost works from
+    /// now on.
     #[must_use]
     pub const fn with_pricing(mut self, pricing: Pricing) -> Self {
         self.pricing.default = pricing;
         self
     }
 
-    /// Replace the whole pricing table (the default rate and every per-model rate).
+    /// Replaces all prices.
     #[must_use]
     pub fn with_pricing_table(mut self, table: PricingTable) -> Self {
         self.pricing = table;
         self
     }
 
-    /// Add or replace the rate for one model id on the current table, keyed as replies
-    /// report it, a fallback chain or a gateway remap can serve a model the
-    /// configuration never named, and this is the rate that round then bills at.
+    /// Sets the price of one model. Use the name the provider reports in its replies.
     #[must_use]
     pub fn with_model_pricing(mut self, model: impl Into<String>, rate: Pricing) -> Self {
         self.pricing.by_model.insert(model.into(), rate);
         self
     }
 
-    /// Replace the cumulative token ceiling.
+    /// Limits the tokens of the whole run, sent and received. The run stops with
+    /// [`StopReason::TokenBudgetExhausted`].
+    ///
+    /// Every model call sends the conversation again, so a long run uses more tokens than it
+    /// seems.
     #[must_use]
     pub const fn with_max_total_tokens(mut self, tokens: u64) -> Self {
         self.max_total_tokens = tokens;
         self
     }
 
-    /// Replace the per-reply byte cap (see [`max_reply_bytes`](Bounds::max_reply_bytes)).
+    /// Limits the size of one reply. A larger one counts as a reply in the wrong form.
     #[must_use]
     pub const fn with_max_reply_bytes(mut self, bytes: usize) -> Self {
         self.max_reply_bytes = bytes;
         self
     }
 
-    /// Replace the cumulative cost ceiling (micro-currency). Requires declared pricing
-    /// ([`with_pricing`](Bounds::with_pricing) or
-    /// [`with_pricing_table`](Bounds::with_pricing_table)) to have any effect.
+    /// Limits what the run may cost, in millionths of your currency. The run stops with
+    /// [`StopReason::CostBudgetExhausted`].
+    ///
+    /// It does nothing until you set a price with [`with_pricing`](Self::with_pricing) or
+    /// [`with_pricing_table`](Self::with_pricing_table).
     #[must_use]
     pub const fn with_max_cost_micros(mut self, micros: u64) -> Self {
         self.max_cost_micros = micros;
@@ -538,73 +449,35 @@ impl Bounds {
     }
 }
 
-/// Why a session stopped without finishing. Always an honest signal, the framework
-/// never fabricates a conclusion on exhaustion; consumers decide the fallback (park for
-/// human review, run a deterministic floor, retry elsewhere).
+/// Why a run ended without a result. A stopped run never contains an invented answer.
 ///
-/// `#[non_exhaustive]` because this set grows with the budget envelope, every new
-/// ceiling brings a new reason, so consumer `match`es carry a wildcard arm instead of
-/// breaking on each addition.
+/// New reasons can be added in any version, so end a `match` with `_`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum StopReason {
-    /// The model did not finish within `max_model_rounds` calls.
+    /// The model did not conclude within its calls. Raise the limit, or make the task smaller.
     RoundsExhausted,
-    /// The model violated the action protocol more than `max_repairs` times.
+    /// Too many replies had the wrong form. Describe the result more clearly, or use a stronger
+    /// model.
     RepairsExhausted,
-    /// The session exceeded its wall-clock ceiling.
+    /// The run took too long. Look for a slow tool or a slow model.
     WallClockExceeded,
-    /// The recorded-step cap was reached.
+    /// The run recorded too many steps.
     StepCapReached,
-    /// Cumulative tokens reached [`Bounds::max_total_tokens`].
+    /// The run used all its tokens. Return less from your tools, or raise the limit.
     TokenBudgetExhausted,
-    /// Accrued cost reached [`Bounds::max_cost_micros`].
+    /// The run used all its money.
     CostBudgetExhausted,
-    /// A `SpendLedger` refused the next model call.
-    ///
-    /// The only ceiling in the crate that is **not** per-run. Every other reason here names
-    /// a limit this run reached; this one names a limit the *caller* reached, across however
-    /// many runs it has made. A thousand runs each finishing inside a $5 ceiling spend
-    /// $5,000, and every one of them honestly reports itself within budget, nothing else in
-    /// the crate outlives a run to notice.
-    ///
-    /// The ledger's own explanation is a driver note in the audit trail immediately before
-    /// the stop, and reaches a streaming driver as
-    /// `RunnerEvent::LedgerDenied`.
+    /// Your `SpendLedger` refused the next model call. The limit belongs to the caller and not
+    /// to this run, so starting again does not help.
     LedgerDenied,
-    /// The driver gave the run up. **No ceiling was reached.**
-    ///
-    /// Every other reason here names a limit something reached. This one names a decision:
-    /// an operator pressed stop, a supervisor cancelled the workflow, a deployment is
-    /// draining. [`AgenticSession::stop_now`](crate::session::AgenticSession::stop_now)
-    /// exists for exactly that and is documented as an *honest* stop, and until this
-    /// variant there was nothing honest to hand it. A driver giving up had to claim a budget
-    /// it had not spent, so a trail could not tell a cancelled run from an exhausted one, and
-    /// [`is_budget`](StopReason::is_budget) answered `true` for a run that spent nothing.
-    ///
-    /// Dropping the run future is still the way to *stop* work. It is immediate, where any
-    /// polled flag waits for the current round. This is how you say so afterwards: the
-    /// session was borrowed, so it outlives the dropped future, and `stop_now` puts the
-    /// decision in the trail. Without it a cancelled run and a crashed process are
-    /// indistinguishable to whoever reads it later.
-    ///
-    /// **That the session outlives the future is a property of how you drive the run, not of
-    /// this crate.** It holds for `Runner::run`, which borrows a session you own. It does
-    /// *not* hold for `AgenticBuilder::run` or `AgenticRunner::run`: both own the session they
-    /// build, so dropping the future drops it too and there is nothing left to say this on.
-    /// Use `AgenticBuilder::assemble`, which hands the session and the runner back as two
-    /// halves, the builder's whole assembly, driven by your own loop.
-    ///
-    /// (Named in backticks rather than linked: this is a kernel module, and those three live
-    /// behind the `client` feature, so a link here does not resolve in the kernel-only
-    /// rustdoc build.)
+    /// Someone decided to stop the run. No limit was reached.
     Cancelled,
 }
 
 impl StopReason {
-    /// Whether this stop was caused by a *spend* ceiling (tokens or cost) rather than by
-    /// the shape of the run. Consumers route these differently: a spend stop usually means
-    /// escalate or re-plan, not retry with the same budget.
+    /// Returns `true` if the run stopped because of spending: tokens, cost or the ledger. The
+    /// same run with the same limits would stop in the same place.
     #[must_use]
     pub const fn is_budget(&self) -> bool {
         matches!(

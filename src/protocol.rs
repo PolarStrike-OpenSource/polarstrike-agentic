@@ -1,154 +1,73 @@
-//! The action protocol: how a model reply becomes a typed action, and nothing else.
+//! How a reply of the model becomes an action: call a tool, call several, or conclude.
 //!
-//! Free text can never drive the loop. A reply either parses into an allow-listed
-//! [`Action`] (validated against the consumer's [`FinishSpec`]) or it is a protocol
-//! violation handled with bounded repair.
+//! A reply that is none of these never does anything. The model is asked to send it again.
 //!
-//! # Leniency is allow-listed, not open
-//!
-//! Small models malform the reply schema in a handful of recurring, *recoverable* ways,
-//! most often by putting the tool name in the action slot (`{"action":"nmap", …}`) instead
-//! of wrapping it in the protocol verb. Rejecting those outright converts a real call into
-//! a deterministic strike-out, because the model re-emits the identical shape on every
-//! repair round.
-//!
-//! There are two such malformations, and they are recovered under **different** rules. The
-//! distinction is precise on purpose, because one of them is gated by an allow-list here and
-//! the other is not.
-//!
-//! **A bare verb**, `{"action":"nmap"}`, with no `tool` field, is ambiguous: nothing in the
-//! reply says whether `nmap` is a tool name or a protocol verb the parser has not heard of.
-//! Recovery is therefore scoped to **names the consumer declared**. Register them with
-//! [`JsonProtocol::with_tool_names`], or construct the protocol already wired to a registry
-//! with `JsonProtocol::for_registry` (`client` feature) so there is no second list to forget.
-//! A bare `{"action":"nmap"}` then recovers; a bare `{"action":"launch_missiles"}` is a
-//! protocol violation. With **no** names declared this recovery is off entirely.
-//!
-//! **An explicit `tool` field**, `{"action":"knowledge_search","tool":"knowledge_search"}`,
-//! is not ambiguous: the reply states the invoke intent outright. That parses into
-//! [`Action::Invoke`] regardless of the declared list, including when the list is empty. It
-//! is worth being blunt about what that does and does not mean: **parsing is not
-//! authorization.** The parser's job is to read intent; the closed gate is
-//! `ToolRegistry::dispatch`, which refuses a name that was never registered, so
-//! `{"action":"launch_missiles","tool":"launch_missiles"}` becomes a *request* that the
-//! registry then denies with `ToolDenial::UnknownTool`. Nothing dispatches. Refusing to
-//! parse it would move no boundary; it would only turn a recoverable call into a
-//! deterministic strike-out.
-//!
-//! So the honest statement of the guarantee is this: the parser never *invents* a tool name
-//! the model did not state, the allow-list decides when an ambiguous verb may be read as a
-//! tool, and the registry, not the parser, is what stands between a name and an effect.
+//! Small models often write the name of a tool where the action belongs: `{"action":
+//! "order_status"}`. That is accepted only for names you declared, for example with
+//! `JsonProtocol::for_registry`. Any other name is an invalid reply.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// One requested tool invocation (the element of a batch).
+/// One call of a tool that the model asks for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
-    /// The requested tool name.
+    /// The name of the tool.
     pub tool: String,
-    /// The tool input object (`{}` when omitted).
+    /// The input. It is `{}` if the model gave none.
     pub input: Value,
 }
 
-/// A parsed, validated model action.
-///
-/// Deliberately exhaustive, no `#[non_exhaustive]`: the action kinds are the whole
-/// allow-list of what model output can make the loop do, and code dispatching them must
-/// handle every kind or fail to compile. A wildcard arm here is a dropped dispatch or a
-/// swallowed conclusion; a new kind is a declared breaking change.
+/// What a valid reply can ask for. There is nothing else a model can make the run do.
 #[derive(Debug)]
 pub enum Action<F> {
-    /// The model requests one tool invocation.
+    /// Run one tool.
     Invoke {
-        /// The requested tool name (dispatch/allow-listing is the driver's job).
+        /// The name of the tool. Whether it exists is checked later, by the registry.
         tool: String,
-        /// The tool input object (`{}` when omitted).
+        /// The input. It is `{}` if the model gave none.
         input: Value,
     },
-    /// The model requests several independent lookups in one turn. The session queues
-    /// them and hands the driver one [`Turn::RunTools`](crate::session::Turn) at a time,
-    /// batching is a prompt-efficiency feature, not a concurrency contract.
+    /// Run several tools that do not depend on each other. The session passes them on together
+    /// as one [`Turn::RunTools`](crate::session::Turn::RunTools).
     InvokeBatch(Vec<ToolCall>),
-    /// The model finished with a spec-valid outcome.
+    /// Conclude.
     Finish {
-        /// The validated, typed outcome.
+        /// The result, after your check.
         output: F,
-        /// The raw finish object as the model produced it, kept for the audit record.
+        /// The object as the model wrote it. It goes into the record.
         raw: Value,
     },
 }
 
-/// What a valid conclusion *is* for one consumer: the contract text the model sees, and
-/// the validation that turns a raw finish object into a typed outcome (or rejects it).
+/// Describes your own result: what the model is told about it, and how it is checked.
 pub trait FinishSpec {
-    /// The typed outcome of a finished session.
+    /// The type of the result.
     type Output;
 
-    /// Human-readable contract for the finish object, spliced into the protocol
-    /// instructions (e.g. field names, allowed enum values, ranges).
+    /// Returns the text that tells the model which fields to write, which values are allowed and
+    /// in which range.
+    ///
+    /// The model sees only this, so it has to say everything that [`validate`](Self::validate)
+    /// checks.
     fn contract(&self) -> String;
 
-    /// Validate a raw finish object. `Err` rejects the reply as a protocol violation
-    /// (bounded repair follows), out-of-range values must never pass.
-    ///
-    /// The `Err` text is the rejection reason, in terms the model can act on
-    /// (`` `confidence` must be between 0.0 and 1.0 ``). [`JsonProtocol`] can splice it,
-    /// truncated, into a repair instruction that names the field that failed instead of
-    /// restating the whole schema, the difference between a deterministic strike-out and a
-    /// one-round fix.
-    ///
-    /// **Where that happens matters, and this doc overstated it until an audit checked.**
-    /// The splicing lives in [`Protocol::repair_prompt_for`], and the built-in session does
-    /// not call it: `AgenticSession` repairs with the context-free
-    /// [`Protocol::repair_prompt`], so under `Runner` your reason text reaches the model
-    /// only if you drive the session yourself and ask for it.
-    ///
-    /// Write the reason as though it will, because the rule costs nothing and the day
-    /// someone wires it up is not the day to discover the reasons were unsafe: state the
-    /// contract term that was violated, and **never echo a model-supplied value into the
-    /// reason**. A spliced reason lands in a trusted user-role instruction that is
-    /// deliberately unfenced, so an echoed value would re-admit untrusted text into the one
-    /// channel the fencing defense reserves for the consumer.
+    /// Checks the object of the model and turns it into your type.
     ///
     /// # Errors
     ///
-    /// The rejection reason for a finish object that violates the contract, a missing or
-    /// mistyped field, an out-of-range value. The session treats it as a protocol
-    /// violation and spends a repair, never a conclusion.
+    /// Return an error for everything you do not want. The reply then counts as invalid, and the
+    /// model may try again. The session does not send it your reason. To send it, drive the session
+    /// yourself and use [`Protocol::repair_prompt_for`].
     fn validate(&self, value: &Value) -> Result<Self::Output, String>;
 
-    /// A JSON Schema for the finish object, when this spec can describe itself.
+    /// Returns a JSON Schema of the result. Only native function calling uses it, and some
+    /// providers enforce it.
     ///
-    /// Used **only** in native tool-calling mode, where the `conclude` function is put on the
-    /// request as a callable function. Without one, the default, that function is
-    /// advertised with an unconstrained object (`{"type":"object","additionalProperties":
-    /// true}`) and the whole contract lives in its *description*, so the model is asked in
-    /// prose and may answer with anything. Returning a schema hands the vendor the constraint
-    /// instead, and a vendor that enforces it cannot emit a finish object that
-    /// [`validate`](FinishSpec::validate) would reject.
-    ///
-    /// **It never replaces `validate`.** Three reasons, each sufficient on its own: the
-    /// JSON-action protocol does not send functions at all, so nothing constrains that path;
-    /// a `FallbackProvider` can hand the same
-    /// run to a different vendor mid-flight, and support is not uniform; and a schema
-    /// expresses shape, while a contract routinely expresses more than shape (a confidence
-    /// that must be in `[0, 1]`, a verdict that must match the evidence cited). A schema is a
-    /// narrower net placed earlier, not a replacement for the one at the end.
-    ///
-    /// **The schema must accept everything `validate` accepts.** It is the earlier, narrower
-    /// net, and a net narrower than the real rule rejects conclusions the run would have been
-    /// happy with, a vendor enforcing `additionalProperties: false` refuses a reply that
-    /// carried one extra field, and the run spends a repair on a conclusion that was valid.
-    /// Err loose: `validate` is still the authority, and it runs on every path.
-    ///
-    /// Derive it with `schemars` if the outcome is a type, the crate already does exactly
-    /// that for tool inputs in `TypedTool::derived` (a plain span: it exists only under the `schema` feature, so a link would dangle in a build without it), or
-    /// write it by hand. Whatever you return is sent verbatim as the function's `parameters`,
-    /// so it must be a schema that vendor accepts: most reject `oneOf` at the root, and
-    /// OpenAI's strict mode additionally requires every property to be listed in `required`.
+    /// It does not replace [`validate`](Self::validate), because not every provider enforces it
+    /// and the default protocol does not send it.
     ///
     /// ```
     /// # use polarstrike_agentic::protocol::FinishSpec;
@@ -177,45 +96,28 @@ pub trait FinishSpec {
         None
     }
 
-    /// The finish-object field carrying user-visible prose, if this spec has one.
-    ///
-    /// Streaming exists to put text on a screen as it arrives, but what a JSON protocol
-    /// actually streams is the JSON, a UI wired to the raw deltas renders `{"`, `action`,
-    /// `":"`, `con`, `clude` before it renders a single word of the answer. Naming the
-    /// field here lets [`Protocol::stream_projector`] pull the prose back out of the partial
-    /// document, so a consumer can show the answer instead of the envelope.
-    ///
-    /// `None`, the default, means this spec has no single prose field (a structured
-    /// verdict, a set of scores) and nothing should be projected. That is the honest answer
-    /// for most specs, and it is why this is opt-in rather than guessed.
+    /// Returns the field with the text that a person reads. `RunnerEvent::AnswerDelta` then
+    /// contains this text while it arrives. The default is `None`.
     fn streaming_field(&self) -> Option<&str> {
         None
     }
 }
 
-/// The built-in [`FinishSpec`] for the most common case: the model concludes with a single
-/// free-text answer, so you implement no trait at all. The finish object is
-/// `{"action":"conclude","answer":"<text>"}` (rename the field via [`TextAnswer::field`]).
-///
-/// This is the on-ramp, `JsonProtocol::new(TextAnswer::new())` yields a text-answering
-/// run with every kernel guarantee still in force (bounds, fencing, audit trail, honest
-/// stops); only the *shape* of the conclusion is relaxed to plain text. Reach for a custom
-/// `FinishSpec` the moment you want a typed, validated conclusion (an enum verdict, a
-/// bounded score, required fields).
+/// A result that is just text. The model writes it into one field.
 #[derive(Debug, Clone)]
 pub struct TextAnswer {
     field: String,
 }
 
 impl TextAnswer {
-    /// A text answer carried in the `answer` field.
+    /// Uses the field `answer`.
     pub fn new() -> Self {
         Self {
             field: "answer".to_string(),
         }
     }
 
-    /// A text answer carried in a custom field name (e.g. `"summary"`, `"reply"`).
+    /// Uses a field with another name, such as `summary`.
     #[must_use]
     pub fn field(name: impl Into<String>) -> Self {
         Self { field: name.into() }
@@ -266,23 +168,10 @@ impl FinishSpec for TextAnswer {
     }
 }
 
-/// The decoded value of a JSON string field, read out of a **partial** document.
+/// Reads a text field out of JSON that has not completely arrived.
 ///
-/// Written for streaming. A model emitting `{"action":"conclude","answer":"The sky is …`
-/// hands a UI those bytes as they arrive, so a consumer wiring the stream to a screen
-/// renders JSON punctuation one fragment at a time, `{"`, `action`, `":"`, `con`, `clude`
-///, instead of prose. This reads the answer out of the fragment that has arrived so far.
-///
-/// Returns `None` until `field` appears as a key with a string value: a reply that is still
-/// opening its object, or one whose action is a tool call and carries no such field at all,
-/// projects to nothing rather than to a guess.
-///
-/// Truncation is the whole difficulty, and it is handled by *withholding*: a buffer ending
-/// mid-escape (`…\` or `…\u26`) stops before that escape rather than emitting a stray
-/// backslash or a replacement character that a later chunk would contradict. The result is
-/// therefore monotonic, as more of the document arrives the returned prefix only ever
-/// grows, never rewrites, which is what lets a caller emit the difference and never have
-/// to retract what it already showed.
+/// Returns `None` until the field has begun. A character that is only half there is left out
+/// until the rest arrives. You need this only for a streaming protocol of your own.
 ///
 /// ```
 /// use polarstrike_agentic::protocol::partial_string_field;
@@ -394,78 +283,48 @@ fn value_start(buffer: &str, field: &str) -> Option<usize> {
     None
 }
 
-/// Decodes the user-visible prose out of a partial reply, incrementally.
+/// Reads the answer out of a reply that is still arriving.
 ///
-/// Call it with **everything received so far** after each chunk; it returns only the text
-/// that is *new* since the last call, or `None` when the reply has not yet reached anything
-/// renderable, an object still opening, or a round that is a tool call rather than a
-/// conclusion.
-///
-/// `FnMut`, because it remembers how far it has read. A stateless projector would have to
-/// re-decode the whole buffer on every chunk, which is quadratic in the reply length: a
-/// measured 11 KB reply spent 13.6 ms of release-mode CPU re-scanning, and it grows with
-/// the square. Owned and `Send` so a driver can carry it across an await without borrowing
-/// the protocol.
+/// Call it after each piece with everything received so far. It returns only what is new, or
+/// `None` if there is nothing to show.
 pub type StreamProjector = Box<dyn FnMut(&str) -> Option<String> + Send>;
 
-/// A reply protocol: renders the instruction block and parses replies into actions.
+/// A way to talk to the model: the instructions for its replies, and how they are read.
+/// [`JsonProtocol`] is the one this crate uses.
 pub trait Protocol {
-    /// The typed outcome this protocol validates conclusions into.
+    /// The type of the result.
     type Output;
 
-    /// The protocol block for the system prompt (reply shape, verbs, finish contract).
+    /// Returns the part of the system prompt that explains how to reply. `tool_catalog` is the
+    /// description of the tools.
     fn instructions(&self, tool_catalog: &str) -> String;
 
-    /// Parse one raw model reply. `None` is a protocol violation.
+    /// Reads a reply. `None` means that it is invalid.
     fn parse(&self, reply: &str) -> Option<Action<Self::Output>>;
 
-    /// A projector that decodes user-visible text out of a **partial** reply, for
-    /// streaming to a screen. `None`, the default, means this protocol has nothing to
-    /// project, which keeps every existing implementation compiling and behaving as before.
-    ///
-    /// The problem it solves: a protocol that wraps answers in JSON makes raw token deltas
-    /// unreadable, so the streaming feature does not deliver the live UX it exists for.
-    /// [`JsonProtocol`] implements this via [`partial_string_field`].
-    ///
-    /// It returns an **owned** projector rather than projecting through `&self` so a driver
-    /// can hold it across the streaming call without borrowing the protocol, which would
-    /// otherwise force a `Sync` bound onto every protocol in the crate just to render text.
+    /// Returns a reader for answers that are still arriving. The default is `None`, and then
+    /// nothing can be shown before the reply is complete.
     fn stream_projector(&self) -> Option<StreamProjector> {
         None
     }
 
-    /// The repair instruction sent after a protocol violation.
+    /// Returns the message that asks the model to send an invalid reply again.
     fn repair_prompt(&self) -> String;
 
-    /// The repair instruction for THIS violating reply. Defaults to the context-free
-    /// [`repair_prompt`](Protocol::repair_prompt), so existing implementations keep
-    /// compiling; [`JsonProtocol`] overrides it to name the reason a finish object was
-    /// rejected.
+    /// Returns the same message for one particular reply. [`JsonProtocol`] adds the reason from
+    /// your [`FinishSpec::validate`].
     ///
-    /// **Nothing in this crate calls it.** `AgenticSession`
-    /// repairs with the context-free [`repair_prompt`](Protocol::repair_prompt), so a run
-    /// driven by `Runner` never reaches this method (a plain code span: `Runner` is behind the
-    /// `client` feature, and a link from this kernel module would dangle in a kernel build).
-    /// It is here for
-    /// a driver advancing the session by hand that wants to tell the model which term it
-    /// violated, a materially better repair, bought with the risk documented below. Wiring
-    /// it into the session is a deliberate change, not an oversight to be quietly corrected:
-    /// it would move model-derived text into a trusted message on the default path.
-    ///
-    /// `reply` is raw model output. An override derives its instruction from it
-    /// statelessly (re-parse, never cache, a stored diagnosis desyncs from the reply it
-    /// described) and must bound what it splices: the result lands in a trusted,
-    /// unfenced user-role message.
+    /// The session does not use it. Call it when you drive the session yourself. The model
+    /// trusts this message, so the reason must not repeat text from the reply.
     fn repair_prompt_for(&self, reply: &str) -> String {
         let _ = reply;
         self.repair_prompt()
     }
 }
 
-/// The JSON action protocol: every reply must be exactly one JSON object with an
-/// `action` verb, `{"action":"tool","tool":…,"input":{…}}` to request evidence, or
-/// `{"action":"conclude", …spec fields…}` to finish. Reasoning-model `<think>` blocks
-/// and code fences are tolerated around the object; the JSON inside is what counts.
+/// The protocol of this crate. Every reply is one JSON object with an `action`.
+///
+/// Text before and after the object, code fences and complete `<think>` blocks are ignored.
 #[derive(Debug, Clone)]
 pub struct JsonProtocol<S> {
     spec: S,
@@ -478,8 +337,8 @@ pub struct JsonProtocol<S> {
 }
 
 impl<S: FinishSpec> JsonProtocol<S> {
-    /// A JSON protocol over `spec` with the default verbs (`tool` / `conclude`) and **no
-    /// declared tool names**, so bare-verb recovery is off (see the module docs).
+    /// Creates the protocol for your result, without any names of tools.
+    /// `for_registry` is better if you have a registry.
     pub fn new(spec: S) -> Self {
         Self {
             spec,
@@ -492,23 +351,15 @@ impl<S: FinishSpec> JsonProtocol<S> {
         }
     }
 
-    /// Project this finish-object field when streaming, overriding whatever the spec
-    /// names in [`FinishSpec::streaming_field`].
-    ///
-    /// Only needed when the spec cannot name the field itself, a spec you do not own, or
-    /// one whose prose field depends on how it was configured. [`TextAnswer`] already names
-    /// its own, so the common case needs nothing.
+    /// Sets the field whose text is shown while it arrives. [`TextAnswer`] already does this.
     #[must_use]
     pub fn streaming_field(mut self, field: impl Into<String>) -> Self {
         self.stream_field = Some(field.into());
         self
     }
 
-    /// Declare the allow-listed tool names, enabling bare-verb recovery **for those names
-    /// only**.
-    ///
-    /// Pass the registry's own list, `ToolRegistry::names` (client ring)
-    ///, so the parser's leniency can never exceed the registry's allow-list:
+    /// Declares the names of your tools. They are named when a reply has to be repaired, and the
+    /// short form `{"action": "order_status"}` works for them.
     ///
     /// ```
     /// # use polarstrike_agentic::prelude::*;
@@ -524,12 +375,12 @@ impl<S: FinishSpec> JsonProtocol<S> {
     /// # }
     /// let protocol = JsonProtocol::new(Answer).with_tool_names(["rule_history"]);
     ///
-    /// // A declared name in the action slot recovers as an invocation…
+    /// // A declared name where the action belongs is read as a call.
     /// assert!(matches!(
     ///     protocol.parse(r#"{"action":"rule_history","rule_id":"r-1"}"#),
     ///     Some(Action::Invoke { .. })
     /// ));
-    /// // …an undeclared one is a protocol violation, not a dispatch.
+    /// // Any other name is an invalid reply.
     /// assert!(protocol.parse(r#"{"action":"launch_missiles"}"#).is_none());
     /// ```
     #[must_use]
@@ -542,34 +393,18 @@ impl<S: FinishSpec> JsonProtocol<S> {
         self
     }
 
-    /// The declared tool names, sorted. Empty means bare-verb recovery is off.
+    /// Returns the declared names in alphabetical order.
     pub fn tool_names(&self) -> Vec<&str> {
         self.known_tools.iter().map(String::as_str).collect()
     }
 
-    /// Override the invoke and finish verbs.
-    ///
-    /// **Unchecked caller precondition**, not a validated argument: both must be non-empty
-    /// and distinct from each other *and* from the batch verb `"tools"`, which is fixed and
-    /// has no setter.
+    /// Changes the words for calling a tool and for concluding. The defaults are `tool` and
+    /// `conclude`.
     ///
     /// # Panics
     ///
-    /// On a collision, and on an empty verb. This used to be accepted silently and surfaced
-    /// only as unexplained protocol violations, because [`Protocol::parse`] tries invoke, then
-    /// batch, then finish, a shadowed form never reaches its own branch, so
-    /// `with_verbs("tools", "done")` turned every batch reply into a violation and
-    /// `with_verbs("call", "tools")` turned every conclusion into one, run after run, with
-    /// nothing pointing at the verb responsible. An empty verb matches any object with no
-    /// `action` field, so every reply parses as that verb.
-    ///
-    /// It is a construction bug rather than a runtime state, which is the same call
-    /// `FallbackProvider::new` makes about an empty chain: there is no recovery to offer and
-    /// no run in which it is what the caller meant.
-    ///
-    /// Not honored in native function-calling mode: that path normalizes the endpoint's own
-    /// tool calls into the *default* verbs (`tool` / `tools` / `conclude`), so a protocol
-    /// carrying custom verbs will not recognize what the normalizer emits.
+    /// Panics if a word is empty, if both are the same, or if one of them is `tools`, which is
+    /// used for several calls.
     #[must_use]
     pub fn with_verbs(mut self, invoke: impl Into<String>, finish: impl Into<String>) -> Self {
         let invoke = invoke.into();
@@ -604,19 +439,15 @@ impl<S: FinishSpec> JsonProtocol<S> {
         self
     }
 
-    /// Drop the batch verb from the PROTOCOL instructions (parsing still accepts it).
-    /// Measured motivation: small models fail the reply schema materially more often
-    /// when offered three reply forms instead of two, a 3B analyst doubled its
-    /// repairs-exhausted rate with the batch line advertised. Sequential lookups cost
-    /// extra rounds but conclude far more reliably; keep the default (advertised) for
-    /// capable models.
+    /// Does not tell the model that it can ask for several tools at once. Such replies are still
+    /// accepted. Small models are often more reliable without the hint.
     #[must_use]
     pub fn without_batch_hint(mut self) -> Self {
         self.advertise_batch = false;
         self
     }
 
-    /// The wrapped finish spec.
+    /// Returns the description of the result.
     pub fn spec(&self) -> &S {
         &self.spec
     }
@@ -624,16 +455,7 @@ impl<S: FinishSpec> JsonProtocol<S> {
 
 #[cfg(feature = "client")]
 impl<S: FinishSpec> JsonProtocol<S> {
-    /// A JSON protocol pre-wired to `registry`: the bare-verb allow-list IS
-    /// `ToolRegistry::dispatchable_names`,
-    /// so the parser's leniency and the registry's dispatch set share one source of truth.
-    ///
-    /// This is the manual-path counterpart of what
-    /// `AgenticBuilder` wires automatically.
-    /// Forgetting the hand-wiring is silent, bare-verb recovery quietly off, repair
-    /// prompts that never name a tool, so the correct call should be the shortest one.
-    /// [`JsonProtocol::new`] + [`with_tool_names`](JsonProtocol::with_tool_names) remain
-    /// for a deliberately narrower list.
+    /// Creates the protocol for your result with the names of all tools in a registry.
     pub fn for_registry(spec: S, registry: &crate::tool::ToolRegistry) -> Self {
         Self::new(spec).with_tool_names(registry.dispatchable_names())
     }
@@ -839,14 +661,10 @@ fn invoke_input(value: &Value) -> Value {
     Value::Object(object)
 }
 
-/// Pull the FIRST JSON object out of a reply: drop a `<think>…</think>` block, unwrap
-/// code fences implicitly, then balanced-brace-scan the first complete `{…}` object. An
-/// unterminated think block yields nothing (the reply is a violation).
+/// Finds the JSON object in a reply, even if there is text, a code fence or a `<think>` block
+/// around it. Returns `None` if there is none, or if a `<think>` block never ends.
 ///
-/// First, not outermost-span: small models sometimes emit SEVERAL objects in one reply
-/// (a tool call or two, then their conclusion, a plan, not an action). Spanning them
-/// all is unparseable garbage; the first object is the action to execute, and the loop
-/// feeds its result back so the model re-decides with real evidence.
+/// If a reply contains several objects, you get the first one.
 pub fn extract_json(text: &str) -> Option<Value> {
     let text = match (text.find("<think>"), text.find("</think>")) {
         (Some(start), Some(end)) if end > start => {

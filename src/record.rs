@@ -1,10 +1,7 @@
-//! Incremental step persistence: the audit trail is written as the run happens, not
-//! reconstructed after it.
+//! Where the steps of a run are stored.
 //!
-//! A [`Recorder`] is where [`StepRecord`]s go the moment they are emitted, a database,
-//! a log, an in-memory sink. The runner's default posture is the strictest one: **if a
-//! step cannot be recorded, the run fails honestly** rather than continuing unaudited.
-//! An autonomous system that cannot write its audit trail has no business acting.
+//! Each step is stored as soon as it happens. If that fails, the run ends, because nothing may
+//! go on without a record.
 
 use std::sync::Mutex;
 
@@ -19,65 +16,49 @@ pub use async_trait::async_trait as record_async_trait;
 
 use crate::step::StepRecord;
 
-/// A step-persistence failure. The message should say what was lost and why.
-///
-/// The payload is private so the message can gain structure later without a breaking
-/// change: construct with [`msg`](RecorderError::msg), read through
-/// [`message`](RecorderError::message) or `Display` (which adds the layer-naming prefix).
+/// A step could not be stored.
 #[derive(Debug, Error)]
 #[error("recorder failure: {0}")]
 pub struct RecorderError(String);
 
 impl RecorderError {
-    /// A failure with the given message.
+    /// Creates an error with a message. Say what was lost and why.
     pub fn msg(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 
-    /// The failure message, without the `Display` prefix.
+    /// Returns the message.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.0
     }
 }
 
-/// A durable sink for step records. Implementations own their transactional semantics;
-/// the runner records steps one at a time, in emission order.
+/// The place where steps are stored. Implement it over your database.
 #[async_trait]
 pub trait Recorder: Send + Sync {
-    /// Persist one step.
+    /// Stores one step. The steps of a run arrive one after another, in order.
+    ///
+    /// If you return an error, the run ends.
     async fn record(&self, step: &StepRecord) -> Result<(), RecorderError>;
 }
 
-/// An in-memory recorder: the reference implementation and the test workhorse.
+/// Keeps the steps in memory. Good for tests.
 ///
-/// **It grows without bound, on purpose.** One `Vec`, appended to for the life of the value,
-/// with no cap and no eviction, so a long-lived service that shares one across runs holds
-/// every step of every run it has ever driven. That is the wrong failure for a production
-/// sink and the right one for this type: an audit trail that silently forgets is worse than
-/// one that grows, and the same "refuse, never evict" reasoning that bounds the idempotency
-/// ledger says a *record* must never be dropped to make room. So it is not bounded, and this
-/// paragraph exists instead.
-///
-/// Every example in this crate uses it because every example is one run in one process.
-/// A service wants a [`Recorder`] that writes somewhere durable, the trait is one method,
-/// or [`DiscardRecorder`] where the trail genuinely is not wanted. [`len`](Self::len) reports
-/// the growth without cloning the records, which [`steps`](Self::steps) does.
+/// It never forgets anything, so in a service that runs for a long time it would fill the
+/// memory.
 #[derive(Default, Debug)]
 pub struct InMemoryRecorder {
     steps: Mutex<Vec<StepRecord>>,
 }
 
 impl InMemoryRecorder {
-    /// An empty in-memory recorder.
+    /// Creates an empty one.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// How many steps are held, without cloning them.
-    ///
-    /// [`steps`](Self::steps) clones the whole trail, so a consumer watching an unbounded
-    /// buffer for growth would have been doubling it to measure it.
+    /// Returns how many steps there are.
     #[must_use]
     pub fn len(&self) -> usize {
         self.steps
@@ -86,14 +67,13 @@ impl InMemoryRecorder {
             .len()
     }
 
-    /// Whether nothing has been recorded yet.
+    /// Returns `true` if there are no steps.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// A snapshot of everything recorded so far, in order. A poisoned lock recovers,
-    /// records already written are still the honest trail.
+    /// Returns a copy of all steps in order.
     pub fn steps(&self) -> Vec<StepRecord> {
         self.steps
             .lock()
@@ -115,21 +95,16 @@ impl Recorder for InMemoryRecorder {
     }
 }
 
-/// A recorder that throws every step away.
+/// Stores nothing.
 ///
-/// A [`Recorder`] is a **required** argument to every driver in this crate, so that
-/// "this run is not audited" is a decision someone wrote down rather than a default nobody
-/// noticed. This type is how you write it down: it is deliberately verbose, deliberately
-/// greppable, and named so that it reads as a finding in review.
-///
-/// Legitimate uses: a doctest, an offline eval harness scoring outcomes rather than
-/// trails, a benchmark. It is not appropriate for anything that acts on a real system.
+/// Every run needs a recorder, so this is how you say that you do not want one. Use it for tests
+/// and measurements, not for a run that changes anything.
 ///
 /// ```
 /// use polarstrike_agentic::record::{DiscardRecorder, Recorder};
 /// # async fn demo() {
 /// let recorder = DiscardRecorder;
-/// // Recording succeeds and stores nothing, honestly, and on purpose.
+/// // Every step is accepted, and nothing is stored.
 /// # let step = polarstrike_agentic::step::StepRecord::new(
 /// #     1, polarstrike_agentic::step::StepKind::Note, "t",
 /// # );

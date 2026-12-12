@@ -1,12 +1,4 @@
-//! Text embeddings: the vector interface behind semantic memory and retrieval.
-//!
-//! An [`Embedder`] turns texts into fixed-dimension vectors. The framework defines the
-//! trait, one wire adapter ([`OpenAiCompatEmbeddings`], the `/embeddings` shape served
-//! by OpenAI, Mistral, Together, Ollama, vLLM, LM Studio and most gateways), and the
-//! [`cosine_similarity`] scoring primitive. Retrieval built on top
-//! ([`VectorMemory`](crate::memory::VectorMemory)) stays honest about trust: whatever an
-//! embedding index returns enters prompts as **fenced, untrusted evidence**, similarity
-//! is relevance, never authority.
+//! Turns text into vectors, so that texts with a similar meaning can be found.
 
 use crate::provider::BuildHttpClient;
 use std::time::Duration;
@@ -23,14 +15,15 @@ pub use async_trait::async_trait as embedding_async_trait;
 use crate::provider::ProviderError;
 use crate::secret::SecretString;
 
-/// A text-embedding transport: `texts` in, one vector per text out, order preserved.
+/// A model that turns text into vectors.
 #[async_trait]
 pub trait Embedder: Send + Sync {
-    /// Embed every text. The result has exactly one vector per input, same order.
+    /// Returns one vector for each text, in the same order.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ProviderError>;
 }
 
-/// An OpenAI-compatible `/embeddings` endpoint bound to one model.
+/// An embedding model behind an address that understands `/embeddings` in the style of OpenAI.
+/// Ollama, vLLM, Mistral and many others do.
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatEmbeddings {
     base_url: String,
@@ -40,12 +33,8 @@ pub struct OpenAiCompatEmbeddings {
 }
 
 impl OpenAiCompatEmbeddings {
-    /// An adapter for `base_url` (e.g. `https://api.openai.com/v1`,
-    /// `http://127.0.0.1:11434/v1`) embedding with `model`. Pass `None` for keyless
-    /// local endpoints.
-    ///
-    /// The key is contained in a [`SecretString`] the moment it arrives, so it cannot reach
-    /// a log through this adapter's `Debug`.
+    /// Creates one for an address such as `http://127.0.0.1:11434/v1` and a model. Pass `None`
+    /// if no key is needed.
     pub fn new(
         base_url: impl Into<String>,
         api_key: Option<String>,
@@ -62,16 +51,8 @@ impl OpenAiCompatEmbeddings {
         }
     }
 
-    /// Use a caller-supplied HTTP client instead of the built-in one.
-    ///
-    /// The seam for everything a network requires and this crate cannot guess: a private
-    /// CA bundle, a corporate egress proxy, client certificates for mTLS, connection-pool
-    /// tuning, or tracing middleware. Without it those are unreachable, an adapter that
-    /// builds its own client privately cannot be deployed inside an estate that mandates any
-    /// of them, whatever else the crate gets right.
-    ///
-    /// The client is used verbatim, **including its timeout**, which replaces this
-    /// adapter's default. Build the timeout into the client you pass.
+    /// Uses your own HTTP client, for example with a proxy or a private certificate authority.
+    /// Its time limit replaces the one of this crate, so set one.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Ok(http);
@@ -156,16 +137,10 @@ impl Embedder for OpenAiCompatEmbeddings {
     }
 }
 
-/// Cosine similarity of two vectors in `[-1, 1]`.
+/// Compares two vectors. 1 means the same direction, 0 means nothing in common, and -1 means the
+/// opposite.
 ///
-/// Anything that cannot yield a real answer scores `0.0`, an honest "no signal", never a
-/// panic and **never a NaN**: mismatched dimensions, an empty or zero vector, and any input
-/// carrying a NaN or infinity. That last case is the one worth naming. `f32::total_cmp`
-/// orders a positive NaN above every real number, so a ranking built on a NaN score puts
-/// the poisoned vector **first**, and in retrieval, first place is what an attacker is
-/// aiming at, because that is what reaches the prompt.
-///
-/// # Examples
+/// If the vectors cannot be compared, for example because their lengths differ, the result is 0.
 ///
 /// ```
 /// use polarstrike_agentic::embedding::cosine_similarity;

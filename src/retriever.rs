@@ -1,16 +1,7 @@
-//! Retrieval for RAG: fetch reference documents for a query and hand them to a session as
-//! **fenced, untrusted evidence**.
+//! Search in your documents, so that a model can answer from them.
 //!
-//! Retrieval-augmented generation is powerful and dangerous in equal measure: the documents
-//! you inject are exactly the channel an attacker uses for indirect prompt injection. This
-//! module keeps the augmentation firmly on the *data* side of the trust boundary, a
-//! [`RetrievalTool`] returns documents as tool evidence, which the session fences before
-//! they ever reach the model. RAG here is retrieval-augmented, not retrieval-*controlled*.
-//!
-//! Multi-realm corpora stay isolated the same way: [`Retriever::retrieve_filtered`] is
-//! fail-closed (a backend that cannot filter refuses rather than answering unfiltered), and
-//! [`RetrievalTool::scoped_by_realm`] turns the calling run's realm, never anything the
-//! model wrote, into that filter.
+//! A [`RetrievalTool`] lets the model search. The documents it finds are put inside a fence,
+//! because a document can contain text that came from a stranger.
 
 use std::sync::Arc;
 
@@ -28,21 +19,21 @@ pub use async_trait::async_trait as retriever_async_trait;
 use crate::memory::{MemoryRecord, MemoryStore};
 use crate::tool::{Tool, ToolContext, ToolError};
 
-/// One retrieved document.
+/// A document, or a piece of one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
-    /// A stable identifier (a URL, a chunk id), useful for citations.
+    /// A name or address for citing it.
     pub id: String,
-    /// The document text handed to the model (already chunked to a sensible size).
+    /// The text the model reads. Split long documents with `chunk_text`.
     pub text: String,
-    /// The relevance score, when the backend provides one (`0.0` otherwise).
+    /// How well it fits the question. It is 0 if your search gives no score.
     pub score: f32,
-    /// Arbitrary consumer metadata (source, tags, offsets).
+    /// Anything else you want to keep with it.
     pub metadata: Value,
 }
 
 impl Document {
-    /// A document with an id and text (score `0.0`, no metadata).
+    /// Creates a document with an id and a text.
     pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -53,39 +44,33 @@ impl Document {
     }
 }
 
-/// A retrieval failure.
-///
-/// The payload is private so the message can gain structure later without a breaking
-/// change: construct with [`msg`](RetrieverError::msg), read through
-/// [`message`](RetrieverError::message) or `Display` (which adds the layer-naming prefix).
+/// A search failed.
 #[derive(Debug, Error)]
 #[error("retriever failure: {0}")]
 pub struct RetrieverError(String);
 
 impl RetrieverError {
-    /// A failure with the given message.
+    /// Creates an error with a message.
     pub fn msg(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 
-    /// The failure message, without the `Display` prefix.
+    /// Returns the message.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.0
     }
 }
 
-/// A constraint on which documents retrieval may return, the channel through which a
-/// caller's authority (a realm, a category) reaches the backend as a server-side
-/// restriction rather than a post-hoc trim.
+/// Which documents a search may return.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetrievalFilter {
-    /// Tags a document must **all** carry to be returned (conjunctive, exact match).
+    /// The labels a document needs. It has to have all of them.
     pub tags: Vec<String>,
 }
 
 impl RetrievalFilter {
-    /// A filter requiring every one of `tags` on each returned document.
+    /// Creates a filter for documents with all these labels.
     pub fn requiring_tags(tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             tags: tags.into_iter().map(Into::into).collect(),
@@ -93,31 +78,25 @@ impl RetrievalFilter {
     }
 }
 
-/// A source of documents for RAG. Back it with a vector database, a search index, a
-/// filesystem, anything. The framework treats everything it returns as untrusted.
+/// A search over your documents. Implement it over your index or database.
 #[async_trait]
 pub trait Retriever: Send + Sync {
-    /// The `k` most relevant documents for `query`, best first.
+    /// Returns at most `k` documents that fit the question, the best first.
     ///
     /// # Errors
     ///
-    /// [`RetrieverError`] when retrieval fails (backend down, bad query).
+    /// Returns a [`RetrieverError`] if the search fails.
     async fn retrieve(&self, query: &str, k: usize) -> Result<Vec<Document>, RetrieverError>;
 
-    /// The `k` most relevant documents for `query` that satisfy `filter`, best first.
+    /// Does the same, but only for documents that pass the filter.
     ///
-    /// The default **refuses** instead of delegating to [`retrieve`](Retriever::retrieve):
-    /// a filter is a security boundary (tenancy, classification), and a backend that
-    /// silently ignored one would hand every caller the whole corpus while the call site
-    /// believes scoping is in force, the exact cross-realm leak filtering exists to
-    /// prevent. A backend that can restrict by tag overrides this; one that cannot stays
-    /// fail-closed. An empty filter is still a filtered call, an unrestricted read is
-    /// spelled [`retrieve`](Retriever::retrieve).
+    /// The default refuses every call. A search that ignored the filter would show one customer
+    /// the documents of another, so write this yourself if your index can filter.
     ///
     /// # Errors
     ///
-    /// [`RetrieverError`] when retrieval fails, and always from the default
-    /// implementation (`filtering unsupported by this retriever`).
+    /// Returns a [`RetrieverError`] if the search fails, and always if you did not write your
+    /// own.
     async fn retrieve_filtered(
         &self,
         query: &str,
@@ -131,15 +110,13 @@ pub trait Retriever: Send + Sync {
     }
 }
 
-/// Adapts any [`MemoryStore`] into a [`Retriever`], so semantic memory
-/// ([`VectorMemory`](crate::memory::VectorMemory)) or a keyword store doubles as a RAG
-/// backend.
+/// Searches in a [`MemoryStore`] as if its notes were documents.
 pub struct MemoryRetriever {
     store: Arc<dyn MemoryStore>,
 }
 
 impl MemoryRetriever {
-    /// A retriever over `store`.
+    /// Creates a search over a store.
     pub fn new(store: Arc<dyn MemoryStore>) -> Self {
         Self { store }
     }
@@ -193,9 +170,10 @@ impl Retriever for MemoryRetriever {
     }
 }
 
-/// A [`Retriever`] exposed to a session as an allow-listed tool: the model asks for context,
-/// the retrieved documents come back as tool evidence, **fenced and untrusted** like
-/// everything else the model reads. Registering one turns any run into a RAG run.
+/// A tool with which the model searches your documents. Its name is `retrieve`.
+///
+/// Without more, it searches everything. If several customers share an index, call
+/// [`scoped_by_realm`](Self::scoped_by_realm).
 pub struct RetrievalTool<R: Retriever> {
     retriever: R,
     name: String,
@@ -205,7 +183,7 @@ pub struct RetrievalTool<R: Retriever> {
 }
 
 impl<R: Retriever> RetrievalTool<R> {
-    /// A retrieval tool over `retriever` (default name `retrieve`).
+    /// Creates the tool.
     pub fn new(retriever: R) -> Self {
         Self {
             retriever,
@@ -218,7 +196,7 @@ impl<R: Retriever> RetrievalTool<R> {
         }
     }
 
-    /// Override the tool name and catalog line.
+    /// Changes the name and the description for the model.
     #[must_use]
     pub fn with_identity(mut self, name: impl Into<String>, catalog: impl Into<String>) -> Self {
         self.name = name.into();
@@ -226,19 +204,11 @@ impl<R: Retriever> RetrievalTool<R> {
         self
     }
 
-    /// Scope every retrieval to the calling run's realm: the realm on
-    /// [`crate::tool::ToolContext`], the trusted side of the boundary, never
-    /// the model's input JSON, becomes a required document tag via
-    /// [`Retriever::retrieve_filtered`].
+    /// Restricts every search to documents that have the realm of the
+    /// [`Caller`](crate::tool::Caller) as a label.
     ///
-    /// This is an explicit opt-in because it binds two namespaces the framework cannot
-    /// conflate for you: it isolates only a corpus whose documents are tagged with the
-    /// literal realm id (as [`MemoryRetriever`] over realm-tagged records is). Scoped,
-    /// the tool fails closed twice over: a run carrying no realm is refused, and a
-    /// retriever that cannot filter refuses through the
-    /// [`retrieve_filtered`](Retriever::retrieve_filtered) default. Left unscoped, the
-    /// tool serves the whole corpus to every caller, correct for a shared reference
-    /// corpus, a cross-realm leak for a multi-realm one.
+    /// Your documents need the exact realm as a label. A run without a realm is refused, and so
+    /// is a [`Retriever`] that cannot filter.
     #[must_use]
     pub fn scoped_by_realm(mut self) -> Self {
         self.realm_scoped = true;

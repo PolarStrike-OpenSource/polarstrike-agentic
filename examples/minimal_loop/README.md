@@ -196,8 +196,8 @@ behaviour changes silently, the recorded output is what catches that.
 
 - [`hello_run`](../hello_run/), the same loop reached through `AgenticBuilder`, when a
   string answer is enough and you do not need to hold the pieces.
-- [`docs/protocol.md`](../../docs/protocol.md), the action verbs, what a violation costs,
-  and what `with_tool_names` does and does not recover.
+- [Reply protocol](../../docs/reference/protocol.md), the exact replies a model may send and
+  what happens with an invalid one.
 
 ---
 

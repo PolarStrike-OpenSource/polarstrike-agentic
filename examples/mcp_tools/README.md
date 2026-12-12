@@ -169,8 +169,9 @@ tool you wrote yourself.
 
 - `mcp_chatbot`, the same admission gate inside a multi-turn product, with a budget, a real
   side effect and an audit trail.
-- `docs/tools.md`, "The four gates", the gates section 3 of this example exercises, written
-  out with the reasoning for each.
+- [Control what a tool may do](../../docs/security/permissions-and-effects.md) and
+  [Use tools from an MCP server](../../docs/tools/mcp.md), the checks that section 3 of this example
+  exercises.
 
 ---
 

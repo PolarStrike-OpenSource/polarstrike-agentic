@@ -78,6 +78,14 @@ python3 scripts/check-examples.py
 # setup lines are visible clutter -- so this is the half reachable without changing how a
 # single line renders. It reports zero today: a regression gate, not a backlog.
 python3 scripts/check-doc-arity.py
+
+# The API pages in docs/reference/api are written from the comments in the source. Change the
+# comment, then run this without --check.
+python3 scripts/api-reference.py --check
+
+# Every relative link and heading in the documentation exists.
+python3 scripts/check-links.py
+
 python3 scripts/prove-guarantees.py
 
 # The cheap half of the harness, in a tenth of a second: does every bait still point at a
@@ -96,10 +104,10 @@ python3 scripts/prove-guarantees.py --check-anchors
 python3 scripts/prove-guarantees.py --check-filters
 
 # The third cheap check, and the one that backs the strongest sentence in the security model:
-# is every numbered defence in docs/security-model.md held down by at least one bait? A bait
+# is every numbered defence in docs/security/security-model.md held down by at least one bait? A bait
 # carries `defence=N` when it maps to one. It reads the list out of the document rather than
 # hard-coding sixteen, because a seventeenth defence added there is exactly the case where
-# "sixteen of the sixteen are covered" silently stops being true.
+# "each of these sixteen defenses has a test" silently stops being true.
 python3 scripts/prove-guarantees.py --check-defences
 
 # And the harness's own verdicts. Every result it prints is decided by two pure functions --
@@ -164,6 +172,17 @@ disconnect does. Use `MockServer` / `MockResponse`; do not add a mock-HTTP depen
 - Adapters move bytes: no prompting logic, no retries beyond transport-level (wrap
   with `RetryProvider` instead), report usage honestly, map failures to
   `Transport`/`Status`/`Malformed`.
+
+## Changing the documentation
+
+`docs/` is the one source. The documentation website shows a copy of it, which is made by a
+script in the documentation repository, so a change there would be lost.
+
+- Write for somebody who wants to get something done: what it is for, an example, how it
+  works, and the limits. Short sentences and everyday words.
+- A new page needs a description on its first line and an entry in `docs/SUMMARY.md`.
+- Never edit `docs/reference/api/`. Change the comment in the source and run
+  `python3 scripts/api-reference.py`.
 
 ## Changelog
 

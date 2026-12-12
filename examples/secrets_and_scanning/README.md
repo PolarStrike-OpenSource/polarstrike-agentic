@@ -168,8 +168,8 @@ conclusion, which is what makes it safe on this seam.
   a real model would be fooled, or would resist.
 - **The scanner does not block.** A hit is recorded as a `Note`; the run still returns
   `Finished` carrying the flagged text. What happens next, review queue, auto-close floor,
-  refusal, is consumer policy, deliberately (`docs/security-model.md`, "What the framework
-  does NOT decide").
+  refusal, is consumer policy, deliberately (see
+  [what stays yours](../../docs/security/security-model.md#what-stays-yours)).
 - **Marker matching is case-insensitive substring matching over a fixed list.** A paraphrase
   passes, and the example demonstrates exactly that with `ADV-2026-0007`. Treat a hit as high
   signal and an absence as no signal.
@@ -191,8 +191,9 @@ conclusion, which is what makes it safe on this seam.
 
 - `rag_run`, the same trust boundary approached from retrieval: a poisoned document arrives
   as fenced tool evidence rather than as instructions.
-- `docs/security-model.md`, defences 3, 12 and 13 are what this example exercises, and the
-  "Residual risks to own consciously" list is where the limits above come from.
+- [Protect your keys](../../docs/security/protect-your-keys.md) and
+  [Protect a run from hostile content](../../docs/security/hostile-content.md), this example in prose,
+  with the limits named above.
 
 ---
 

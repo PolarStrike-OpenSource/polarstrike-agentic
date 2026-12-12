@@ -1,11 +1,4 @@
-//! The Google Gemini native adapter (`POST {base}/v1beta/models/{model}:generateContent`).
-//!
-//! The second non-OpenAI wire shape. The differences it absorbs: auth via the
-//! `x-goog-api-key` header, system prompts as a top-level `systemInstruction` part, the
-//! `user`/`model` role vocabulary (no `assistant`), sampling under `generationConfig`,
-//! `parts`-array content, and `usageMetadata` token naming. Pair with
-//! [`RetryProvider`](super::retry::RetryProvider) for backoff, this adapter keeps the
-//! transport minimal.
+//! Gemini models of Google, through their own API.
 
 use super::BuildHttpClient;
 use std::time::Duration;
@@ -17,12 +10,11 @@ use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::{AttachmentSource, Message, Role};
 use crate::secret::SecretString;
 
-/// This adapter's [`Provider::id`].
+/// The name in the record: `gemini`.
 pub const PROVIDER_ID: &str = "gemini";
 
-/// A Google Gemini (Generative Language API) endpoint.
-///
-/// # Examples
+/// The Gemini API of Google. It does not repeat failed calls, so wrap it in a
+/// [`RetryProvider`](crate::provider::retry::RetryProvider).
 ///
 /// ```
 /// use polarstrike_agentic::provider::gemini::GeminiNative;
@@ -38,13 +30,12 @@ pub struct GeminiNative {
 }
 
 impl GeminiNative {
-    /// An adapter for the hosted API. The key is required. There is no keyless mode on
-    /// this wire.
+    /// Creates one for the API of Google.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self::with_base_url("https://generativelanguage.googleapis.com", api_key)
     }
 
-    /// An adapter for a compatible gateway at `base_url`.
+    /// Creates one for a gateway with the same API.
     pub fn with_base_url(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
@@ -57,27 +48,18 @@ impl GeminiNative {
         }
     }
 
-    /// Switch to native tool-calling. Pass the **same** specs used for the OpenAI wire
-    /// ([`ToolRegistry::native_specs`](crate::tool::ToolRegistry::native_specs) +
-    /// [`conclude_function_spec`](super::openai::conclude_function_spec)); the adapter emits
-    /// them as Gemini `functionDeclarations` and normalizes `functionCall` replies back into
-    /// the kernel's one JSON action shape, session and protocol unchanged.
+    /// Sends your tools for function calling. Get the list from
+    /// [`native_toolset`](crate::agentic_runner::native_toolset), and call
+    /// [`AgenticBuilder::native_tools`](crate::agentic_runner::AgenticBuilder::native_tools) on the
+    /// run.
     #[must_use]
     pub fn with_native_tools(mut self, specs: Vec<Value>) -> Self {
         self.native_tools = Some(specs.iter().filter_map(to_gemini_decl).collect());
         self
     }
 
-    /// Use a caller-supplied HTTP client instead of the built-in one.
-    ///
-    /// The seam for everything a network requires and this crate cannot guess: a private
-    /// CA bundle, a corporate egress proxy, client certificates for mTLS, connection-pool
-    /// tuning, or tracing middleware. Without it those are unreachable, an adapter that
-    /// builds its own client privately cannot be deployed inside an estate that mandates any
-    /// of them, whatever else the crate gets right.
-    ///
-    /// The client is used verbatim, **including its timeout**, which replaces this
-    /// adapter's default. Build the timeout into the client you pass.
+    /// Uses your own HTTP client, for example with a proxy or a private certificate authority.
+    /// Its time limit replaces the one of this crate, so set one.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Ok(http);

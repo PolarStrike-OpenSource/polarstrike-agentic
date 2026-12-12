@@ -182,10 +182,10 @@ will not fail if the behaviour changes silently, the recorded output is what cat
 
 - [`hello_run`](../hello_run/README.md), the same `TextAnswer` on-ramp without the streaming
   callback, if you want the shortest possible run first.
-- [`docs/records-and-eval.md`](../../docs/records-and-eval.md), "The runner" table lists
-  every `RunnerEvent` variant and what `RunContext` carries.
-- [`docs/providers.md`](../../docs/providers.md), "Composing wrappers", for the stacking
-  order that interacts with the `chat_streamed` note above.
+- [Stream a run](../../docs/running/streaming.md), this in prose, and
+  [every event](../../docs/reference/outcomes.md#runnerevent) of a streamed run.
+- [Combine the wrappers](../../docs/models/resilience.md#combine-them), for the order that
+  interacts with the `chat_streamed` note above.
 
 ---
 

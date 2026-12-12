@@ -1,17 +1,9 @@
-//! The async driver: wires a session to a provider and a tool registry and drives it to
-//! an outcome. The session stays the authority, the runner just does the IO the session
-//! asks for, times it, and reports honestly.
+//! The loop that does the work: it calls the model, runs the tools and gives the results to a
+//! session until the session is done.
 //!
-//! Two things a run cannot be built without, and both are constructor arguments rather
-//! than optional builder steps so that forgetting one is a compile error:
-//!
-//! - **whose authority it carries** ([`Caller`]), without it no tool permission can be
-//!   checked, and "a tool never runs with more authority than its caller" would be a note
-//!   in a document instead of a property of the code;
-//! - **where its audit trail goes** ([`Recorder`]), an autonomous system that cannot write
-//!   down what it did has no business acting. Discarding the trail stays possible, but only
-//!   by naming [`DiscardRecorder`](crate::record::DiscardRecorder), which reads as a finding
-//!   in review rather than as a default nobody chose.
+//! A [`Runner`] cannot be created without a [`Caller`], which says who the run acts for, and a
+//! [`Recorder`], which stores what it did. Both belong to the [`RunContext`]. If you want no
+//! record, say so with [`DiscardRecorder`](crate::record::DiscardRecorder).
 
 use std::time::Instant;
 
@@ -27,7 +19,7 @@ use crate::session::{AgenticSession, ModelReply, SessionError, Turn};
 use crate::step::{Attribution, Usage, unix_millis};
 use crate::tool::{Caller, ToolRegistry};
 
-/// The authority a run carries and the sink its audit trail is written to.
+/// Who a run acts for, and where its record goes. Every run needs one.
 ///
 /// ```
 /// use polarstrike_agentic::prelude::*;
@@ -59,7 +51,7 @@ impl std::fmt::Debug for RunContext<'_> {
 }
 
 impl<'a> RunContext<'a> {
-    /// A run acting for `caller`, recording every step through `recorder`.
+    /// Creates the context of a run for `caller`, with `recorder` as the place for its steps.
     pub fn new(caller: &'a Caller, recorder: &'a dyn Recorder) -> Self {
         Self {
             caller,
@@ -68,86 +60,72 @@ impl<'a> RunContext<'a> {
         }
     }
 
-    /// Mark every step this run records as written inside `scope`, a nested loop's name.
+    /// Writes a name into the `scope` of every step.
     ///
-    /// `seq` restarts at 1 for every session, so a run and a child loop sharing one recorder
-    /// wrote rows with the same `run_id` and the same `seq`. Identity says whose run; this
-    /// says which loop of it, and `(run_id, scope, seq)` is what identifies a row.
-    ///
-    /// [`DelegateTool`](crate::tool::delegate::DelegateTool) sets it for the child it drives. Set it
-    /// yourself when driving a nested run by hand, the sans-IO path has the same collision
-    /// and no framework to fill it in.
+    /// Use it when you drive a run inside another one and both write to the same recorder. Both
+    /// count their steps from 1, and the scope tells them apart.
+    /// [`DelegateTool`](crate::tool::delegate::DelegateTool) does this for you.
     #[must_use]
     pub fn within(mut self, scope: &'a str) -> Self {
         self.scope = Some(scope);
         self
     }
 
-    /// The nested loop this run is recording inside, when it is one.
+    /// Returns the name set with [`within`](Self::within).
     #[must_use]
     pub fn scope(&self) -> Option<&'a str> {
         self.scope
     }
 
-    /// The authority every tool invocation in this run is checked against.
+    /// Returns who the run acts for.
     pub fn caller(&self) -> &'a Caller {
         self.caller
     }
 
-    /// Where step records are persisted.
+    /// Returns where the steps are stored.
     pub fn recorder(&self) -> &'a dyn Recorder {
         self.recorder
     }
 }
 
-/// How a driven run ended.
+/// How a run ended: with a result, at a limit, or with an error.
 ///
-/// **Deliberately exhaustive**, no `#[non_exhaustive]`. Every terminal state must be
-/// handled: a wildcard arm that lumped a new outcome in with "finished" or "stopped" could
-/// read a failure as a conclusion, which is exactly the dishonesty this type exists to
-/// prevent. A new way for a run to end changes the sans-IO protocol and is a semantically
-/// breaking change regardless of any attribute, the attribute would only stop the compiler
-/// from pointing at every consumer that now handles it wrong.
+/// The compiler makes you handle all three. Do not combine the last two into one, because a stop
+/// is expected and a failure is not.
 #[derive(Debug)]
 pub enum RunOutcome<F> {
-    /// The session finished with a validated outcome.
+    /// The model concluded, and the conclusion passed your check.
     Finished {
-        /// The typed outcome.
+        /// The result.
         output: F,
-        /// Accumulated accounting.
+        /// What the run used.
         usage: Usage,
-        /// Every distinct model/provider that served a round, in first-use order.
+        /// The models that answered, in the order of their first answer.
         attributions: Vec<Attribution>,
     },
-    /// The session stopped on a budget, an honest exhaustion the consumer handles
-    /// (deterministic fallback, human review, retry elsewhere).
+    /// The run reached a limit or was cancelled. There is no result, also not a partial one.
     Stopped {
-        /// Why the session stopped.
+        /// Which limit it was.
         reason: StopReason,
-        /// Accumulated accounting.
+        /// What the run used.
         usage: Usage,
-        /// Every distinct model/provider that served a round, in first-use order.
+        /// The models that answered, in the order of their first answer.
         attributions: Vec<Attribution>,
     },
-    /// The run failed outside the session's control (provider down, driver bug). The
-    /// session's step records up to this point are still intact and drainable.
+    /// Something outside the run went wrong, such as a model that cannot be reached. The steps
+    /// up to this point are in the record.
     Failed {
-        /// What failed.
+        /// What went wrong.
         error: RunError,
-        /// Accumulated accounting.
+        /// What the run used.
         usage: Usage,
-        /// Every distinct model/provider that served a round, in first-use order.
+        /// The models that answered, in the order of their first answer.
         attributions: Vec<Attribution>,
     },
 }
 
 impl<F> RunOutcome<F> {
-    /// The validated output, or `None` for a stop or a failure.
-    ///
-    /// This is the accessor form of the honesty rule the enum enforces by matching: a
-    /// stopped or failed run has NO output at all, not a default, not a partial, so
-    /// nothing can ever be read out of a non-finished run and mistaken for a conclusion
-    /// the spec never validated.
+    /// Returns the result, or `None` if the run stopped or failed.
     pub fn output(&self) -> Option<&F> {
         match self {
             Self::Finished { output, .. } => Some(output),
@@ -155,11 +133,10 @@ impl<F> RunOutcome<F> {
         }
     }
 
-    /// The validated output by value, or `None` for a stop or a failure.
+    /// Returns the result by value, or `None` if the run stopped or failed.
     ///
-    /// Read [`usage`](RunOutcome::usage) and [`attributions`](RunOutcome::attributions)
-    /// before calling this when telemetry matters: it consumes the outcome, and spend
-    /// is most worth knowing for exactly the runs that did NOT finish.
+    /// It consumes the outcome. Read [`usage`](Self::usage) before, because you want to know the
+    /// cost of a run that did not finish too.
     pub fn into_output(self) -> Option<F> {
         match self {
             Self::Finished { output, .. } => Some(output),
@@ -167,11 +144,7 @@ impl<F> RunOutcome<F> {
         }
     }
 
-    /// Why the run stopped, or `None` unless it ended as [`RunOutcome::Stopped`].
-    ///
-    /// A failure is deliberately not a stop: a stop is an honest budget exhaustion the
-    /// consumer plans for, a failure is something outside the session's control, the
-    /// two are different facts and are never folded into one answer.
+    /// Returns the limit that stopped the run. It is `None` for a result and for a failure.
     pub fn stop_reason(&self) -> Option<StopReason> {
         match self {
             Self::Stopped { reason, .. } => Some(*reason),
@@ -179,7 +152,7 @@ impl<F> RunOutcome<F> {
         }
     }
 
-    /// What failed, or `None` unless the run ended as [`RunOutcome::Failed`].
+    /// Returns what went wrong. It is `None` for a result and for a stop.
     pub fn failure(&self) -> Option<&RunError> {
         match self {
             Self::Failed { error, .. } => Some(error),
@@ -187,8 +160,7 @@ impl<F> RunOutcome<F> {
         }
     }
 
-    /// The accounting, whichever way the run ended, so cost telemetry is one call rather
-    /// than a three-arm match at every call site.
+    /// Returns what the run used, however it ended.
     pub fn usage(&self) -> Usage {
         match self {
             Self::Finished { usage, .. }
@@ -197,11 +169,10 @@ impl<F> RunOutcome<F> {
         }
     }
 
-    /// Every distinct model/provider that served a round, whichever way the run ended.
+    /// Returns the models that answered, however the run ended.
     ///
-    /// More than one entry means a fallback fired or a gateway remapped the request. This
-    /// is the answer to "what actually ran", and it comes from the transport rather than
-    /// from configuration.
+    /// More than one entry means that the model changed during the run, for example because a
+    /// fallback took over.
     pub fn attributions(&self) -> &[Attribution] {
         match self {
             Self::Finished { attributions, .. }
@@ -211,147 +182,121 @@ impl<F> RunOutcome<F> {
     }
 }
 
-/// What a gate decides when the session asks for a tool.
-///
-/// See [`Runner::run_gated`].
+/// The decision about one tool call. Your closure for [`Runner::run_gated`] returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolGate {
-    /// Dispatch it, exactly as an ungated run would.
+    /// Run the tool.
     Execute,
-    /// Do not dispatch. Stop the loop and hand the pending call back to the caller.
-    ///
-    /// Nothing is executed and nothing is fed to the session, so the session stays parked
-    /// on that call: checkpoint it, and a resumed run starts on the same
-    /// [`Turn::RunTools`] as if no time had passed.
+    /// Do not run it. The run stops here, and the session keeps waiting for this call.
     Suspend,
 }
 
-/// How a gated run ended: either it ran to an outcome, or a gate suspended it.
+/// How a run with a gate ended: with an outcome, or waiting for a decision.
 ///
-/// A separate type rather than a new [`RunOutcome`] variant, deliberately. Only a gated run
-/// can suspend, so only a gated caller should have to handle the possibility; adding the
-/// case to `RunOutcome` would force every ordinary `run` caller to match an arm that is
-/// unreachable for them.
+/// [`Runner::run_gated`] returns it. The session is yours, so it is not part of the value.
 #[derive(Debug)]
 pub enum GatedRun<F> {
-    /// The run reached a terminal outcome, finished, stopped, or failed.
+    /// The run ended. The outcome says how.
     Completed(RunOutcome<F>),
-    /// A gate suspended the run at a pending tool call.
+    /// The gate stopped a tool call. The tool did not run.
     ///
-    /// The tool did **not** run. Checkpoint the session
-    /// ([`AgenticSession::checkpoint`](crate::session::AgenticSession::checkpoint)), store
-    /// the bytes, and when the decision arrives resume and feed the result with
-    /// [`feed_tool_result`](crate::session::AgenticSession::feed_tool_result), or feed a
-    /// refusal as evidence, which is how a denied approval reaches the model as a fact it
-    /// must reason about rather than as a crash.
+    /// Store the [`AgenticSession::checkpoint`]. When the decision arrives, continue the session
+    /// and feed it the result, or a refusal that the model can read.
     Suspended {
         /// The tool the model asked for.
         tool: String,
-        /// The input it asked to run with.
+        /// The input the model chose for it.
         input: serde_json::Value,
-        /// Accounting up to the suspension, spend does not vanish because a run paused.
+        /// What the run has used so far.
         usage: Usage,
-        /// Every distinct model/provider that served a round so far.
+        /// The models that answered so far.
         attributions: Vec<Attribution>,
     },
 }
 
-/// A run failure.
+/// Why a run failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RunError {
-    /// The provider could not complete a chat call.
+    /// The model did not answer. Wrap the provider in a
+    /// [`RetryProvider`](crate::provider::retry::RetryProvider) or a
+    /// [`FallbackProvider`](crate::provider::fallback::FallbackProvider) to survive this.
     #[error(transparent)]
     Provider(#[from] ProviderError),
-    /// The driver misused the session (a framework bug if it ever happens).
+    /// The session was driven in the wrong order. With a [`Runner`] this does not happen.
     #[error(transparent)]
     Session(#[from] SessionError),
-    /// A step could not be persisted. Audit-first: a run that cannot write its trail
-    /// does not continue (and does not report success).
+    /// A step could not be stored. The run ends, because nothing may go on without a record.
     #[error(transparent)]
     Recorder(#[from] RecorderError),
-    /// The run was assembled in a state that cannot work, and was refused before the
-    /// first model call rather than burning a budget discovering it.
+    /// The parts do not fit together, and the run was refused before the first model call. The
+    /// message says what is wrong.
     ///
-    /// Currently one case, and the reason this variant exists: native tool calling is two
-    /// independent switches, `AgenticBuilder::native_tools()` suppresses the JSON-in-text
-    /// protocol block, and the adapter's own `with_native_tools(native_toolset(..))` puts the
-    /// functions on the request. That second one is inherent on each concrete adapter
-    /// (`OpenAiCompat`, `AnthropicNative`, `AzureOpenAi`, `GeminiNative`), **not** a `Provider`
-    /// method, which is why the builder cannot flip it for you through the `&dyn Provider`
-    /// it holds, and why this variant has to exist at all. Flipping only the first tells the model about the tools
-    /// in *neither* channel, and nothing about that looks like an error: the run just
-    /// exhausts its rounds producing prose.
+    /// Usually native function calling was set on one side only: on the run with
+    /// [`AgenticBuilder::native_tools`](crate::agentic_runner::AgenticBuilder::native_tools),
+    /// but not on the provider, or with other tools.
     #[error("{0}")]
     Misconfigured(String),
 }
 
-/// A live event from [`Runner::run_streamed`], wire it to a console/UI for progress.
+/// Something that happened during a streamed run. Use it to show progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RunnerEvent {
-    /// A model round is starting.
+    /// The model is being called.
     ModelRoundStarted,
-    /// The attached context strategy ran, but the transcript still exceeds the
-    /// strategy's budget, nothing (or not enough) was eligible to compact. The next
-    /// provider call carries the oversized transcript and may be refused with a
-    /// context-length error; a driver that hears this can swap strategies, raise the
-    /// budget, or stop the run on its own terms instead of the provider's.
+    /// The conversation was shortened and is still longer than you wanted. The model may refuse
+    /// the next call.
     ContextOverBudget {
-        /// What the pass did manage, including the shortfall flag itself.
+        /// What was removed, and what is left.
         report: CompactionReport,
     },
     // NOTE: also emitted when `report.unrecognized_fence` is set without
     // `over_budget`, see the field's own doc. The variant name predates that second
     // reason and is kept rather than renamed, because it is matched in consumer code.
-    /// A [`SpendLedger`](crate::ledger::SpendLedger) refused the next model call, with the
-    /// ledger's own explanation. The run then stops as
-    /// [`StopReason::LedgerDenied`]; the same
-    /// explanation is also a driver note in the audit trail, so a consumer reading only
-    /// persisted records still learns the cause.
+    /// Your [`SpendLedger`](crate::ledger::SpendLedger) refused the next model call. The run
+    /// stops with [`StopReason::LedgerDenied`].
     LedgerDenied {
-        /// Which limit, and what it was.
+        /// The reason the ledger gave.
         reason: String,
     },
-    /// A chunk of streamed model output (one chunk for non-streaming transports).
-    ///
-    /// This is the RAW transport delta, protocol envelope and all. Under a JSON protocol
-    /// that is what the model literally emits, so a UI fed these renders `{"`, `action`,
-    /// `":"`, `con`, `clude` before a single word of the answer. Use it for diagnostics and
-    /// token-level telemetry; use [`AnswerDelta`](RunnerEvent::AnswerDelta) for a screen.
+    /// A piece of the raw reply, with the JSON around the answer. Use it for diagnostics, and
+    /// `AnswerDelta` for a screen.
     TokenDelta(String),
-    /// New user-visible text, decoded out of the partial reply, what to actually render.
+    /// New text of the answer, ready to show. Append each piece to the last one. Text that was
+    /// sent is never taken back.
     ///
-    /// Emitted only when the protocol can project prose from an incomplete document
-    /// ([`Protocol::stream_projector`]); a protocol that cannot, or a round whose action is a
-    /// tool call rather than a conclusion, emits none of these at all. Each carries only
-    /// the text not yet emitted this round, so appending them in order reconstructs the
-    /// answer, and nothing already shown is ever retracted.
+    /// There is none if the reply asks for a tool, or if the protocol cannot read an unfinished
+    /// reply.
     AnswerDelta(String),
-    /// A tool dispatch is starting.
+    /// A tool is about to run.
     ToolStarted {
-        /// The tool name.
+        /// The name of the tool.
         tool: String,
     },
-    /// A tool dispatch finished.
+    /// A tool has returned.
     ToolFinished {
-        /// The tool name.
+        /// The name of the tool.
         tool: String,
         /// How long it took, in milliseconds.
         duration_ms: u64,
     },
-    /// The run finished with a validated outcome.
+    /// The run finished with a result.
     Finished,
-    /// The run stopped on a budget.
+    /// The run reached a limit.
     Stopped {
-        /// Why the run stopped.
+        /// Which limit it was.
         reason: StopReason,
     },
-    /// The run failed (provider, recorder, or driver).
+    /// The run failed.
     Failed,
 }
 
-/// Drives sessions to completion against a provider and a registry.
+/// Drives a session with a model and tools.
+///
+/// [`AgenticBuilder`](crate::agentic_runner::AgenticBuilder) creates one for you. Create it
+/// yourself when you hold the session, for example to run the next question in the same
+/// conversation or to cancel.
 pub struct Runner<'a> {
     provider: &'a dyn Provider,
     registry: &'a ToolRegistry,
@@ -372,10 +317,7 @@ impl std::fmt::Debug for Runner<'_> {
 }
 
 impl<'a> Runner<'a> {
-    /// A runner over the given provider, registry, chat parameters, and run context.
-    ///
-    /// The context is not optional: see the module docs for why authority and audit are
-    /// constructor arguments rather than builder steps.
+    /// Takes the model, the tools, the parameters and the context of the run.
     pub fn new(
         provider: &'a dyn Provider,
         registry: &'a ToolRegistry,
@@ -392,7 +334,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Where this runner persists step records.
+    /// Returns where the steps are stored.
     #[must_use]
     pub fn recorder(&self) -> &'a dyn Recorder {
         self.context.recorder()
@@ -421,35 +363,22 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Apply a context strategy before every model call (transcript budget management
-    /// for long sessions, see [`crate::context`]).
+    /// Shortens the conversation before a model call when it grows too long.
     ///
-    /// A pass that leaves the transcript over the strategy's budget is surfaced two ways: as
-    /// [`RunnerEvent::ContextOverBudget`] through [`run_streamed`](Runner::run_streamed), for
-    /// a driver that wants to act on it mid-run, and as a note in the audit trail, which
-    /// every driver gets, because a `Recorder` is a required argument and discarding the trail
-    /// means naming `DiscardRecorder` deliberately. The same applies to an inert
-    /// compactor, a strategy whose fence prefix appears nowhere in the transcript, which is
-    /// a wiring mistake rather than a property of the run, and the one a consumer most needs
-    /// told because nothing else about it looks wrong.
-    ///
-    /// Each is noted once per run: both are facts about the run rather than the round, and
-    /// repeating them would bury the trail. Under plain [`run`](Runner::run) the provider's
-    /// refusal still arrives as [`RunOutcome::Failed`] with the real status and body, the
-    /// note is what says why it was coming.
+    /// If it is still too long afterwards, the record gets a note, and
+    /// [`run_streamed`](Self::run_streamed) reports [`RunnerEvent::ContextOverBudget`]. There is
+    /// also a note when the strategy recognizes no tool results at all, which usually means that
+    /// its fence differs from the one of the run.
     #[must_use]
     pub fn with_context_strategy(mut self, strategy: &'a dyn ContextStrategy) -> Self {
         self.strategy = Some(strategy);
         self
     }
 
-    /// Attach a [`SpendLedger`](crate::ledger::SpendLedger), the only ceiling in the crate that outlives one run.
+    /// Adds a limit that covers many runs.
     ///
-    /// Consulted before **every** model call, first one included, so a caller already over
-    /// its limit never makes one. A denial stops the run as
-    /// [`StopReason::LedgerDenied`] with the
-    /// ledger's own explanation as a driver note in the audit trail, never a fabricated
-    /// conclusion. Read [`crate::ledger`] for why it takes a delta rather than a total.
+    /// The ledger is asked before every model call. If it refuses, the run stops with
+    /// [`StopReason::LedgerDenied`], and the reason is in the record.
     #[must_use]
     pub fn with_spend_ledger(mut self, ledger: &'a dyn crate::ledger::SpendLedger) -> Self {
         self.ledger = Some(ledger);
@@ -486,23 +415,20 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// Drive `session` until it finishes, stops, or fails. Tool failures are fed back as
-    /// `{"error": …}` evidence (the loop continues with reduced evidence); provider
-    /// failures end the run, the consumer owns that fallback. Steps persist incrementally
-    /// at every transition, so even a crashed or failed run leaves its full trail behind.
+    /// Drives the session until it finishes, stops or fails.
     ///
-    /// The session's wall-clock ceiling also bounds every provider await: a call still in
-    /// flight when the budget elapses is abandoned (the future is dropped) and the run
-    /// stops honestly as [`StopReason::WallClockExceeded`], with the abandoned round
-    /// recorded in the step history.
+    /// A tool that fails does not end the run. The model reads the error and can go on. A model
+    /// that fails ends it. Each step is stored as it happens, so the record is complete even
+    /// after a crash.
+    ///
+    /// A call that is still running when the time is up is abandoned, and the run stops with
+    /// [`StopReason::WallClockExceeded`].
     pub async fn run<P: Protocol>(&self, session: &mut AgenticSession<P>) -> RunOutcome<P::Output> {
         self.run_streamed(session, &mut |_event| {}).await
     }
 
-    /// Drive `session` exactly like [`Runner::run`], streaming a [`RunnerEvent`] for every
-    /// transition, token deltas (via the provider's streaming transport), tool start/finish,
-    /// and the terminal outcome. The loop still parses complete replies; streaming is
-    /// presentation, so the guarantees are identical to [`run`](Runner::run).
+    /// Does the same as [`run`](Self::run) and reports each event to `on_event`. The result is
+    /// the same as without streaming.
     pub async fn run_streamed<P: Protocol>(
         &self,
         session: &mut AgenticSession<P>,
@@ -531,20 +457,11 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Drive `session` like [`run`](Runner::run), but ask `gate` before dispatching each
-    /// tool, the seam for human-in-the-loop.
+    /// Does the same as [`run`](Self::run) and asks `gate` before each tool runs.
     ///
-    /// Returning [`ToolGate::Suspend`] stops the loop with the pending call handed back and
-    /// **nothing executed**. The session stays parked on that turn, so the usual move is:
-    /// checkpoint it, store the bytes, and when the human decides, resume and feed the
-    /// result, or feed a refusal as evidence, which reaches the model as a fact to reason
-    /// about rather than as a crash.
-    ///
-    /// Suspending was always possible by driving the session by hand; what was missing was
-    /// doing it *without giving up the runner*. Gating one tool used to cost you the whole
-    /// loop, model calls, streaming, the context strategy, step persistence, timing and
-    /// the wall clock, all re-derived around a single decision. This is that loop, with
-    /// one question added.
+    /// If the gate returns [`ToolGate::Suspend`], the run ends as [`GatedRun::Suspended`] and
+    /// the tool did not run. If the model asked for several tools at once, the gate sees them
+    /// before any of them runs, and one `Suspend` stops them all.
     ///
     /// ```no_run
     /// # use polarstrike_agentic::prelude::*;
@@ -559,7 +476,7 @@ impl<'a> Runner<'a> {
     ///     })
     ///     .await;
     /// if let GatedRun::Suspended { tool, input, .. } = outcome {
-    ///     // Park it: `session.checkpoint()` serializes, and a resumed run lands right here.
+    ///     // Store `session.checkpoint()`. A run that continues arrives here again.
     ///     let _ = (tool, input);
     /// }
     /// # }

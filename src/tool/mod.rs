@@ -1,29 +1,14 @@
-//! Typed tools and the allow-listing registry.
+//! Tools, and the registry that decides whether a tool may run.
 //!
-//! A tool is a *capability grant*, so the registry treats it like one. Four gates stand
-//! between a model's request and a side effect, and every one of them is enforced here
-//! rather than left to a consumer's convention:
+//! Four checks stand between the request of a model and your code:
 //!
-//! 1. **The allow-list is closed.** Only a registered name, or a name explicitly declared
-//!    in a [`with_fallback`](ToolRegistry::with_fallback) scope, dispatches. There is no
-//!    path by which a name the consumer never wrote reaches execution.
-//! 2. **Effects are opted into.** [`Safety::Effectful`] tools are denied unless the
-//!    registry declares [`allow_effectful`](ToolRegistry::allow_effectful), a deployment
-//!    posture, visible in one place.
-//! 3. **Authority is carried, not assumed.** Every dispatch takes a [`Caller`]: the realm
-//!    and principal the run acts for, and the permissions they hold. A tool declares
-//!    [`required_permissions`](Tool::required_permissions) and the registry refuses the
-//!    call when the caller lacks them. A tool therefore never runs with more authority
-//!    than whoever triggered the run, the direct mitigation for excessive agency.
-//! 4. **Repeats are governed.** A tool declares its [`Idempotency`]; an effectful tool
-//!    defaults to [`Idempotency::Once`], so the registry refuses an exact repeat within a
-//!    run instead of double-executing a side effect the model asked for twice. That ledger
-//!    lives in the registry, so by default the guarantee lasts as long as the registry
-//!    does, attach an [`IdempotencyStore`] for a run that can resume in another process.
+//! 1. The name has to be registered, or declared with [`ToolRegistry::with_fallback`].
+//! 2. A tool that changes something runs only if the registry allows it with
+//!    [`ToolRegistry::allow_effectful`].
+//! 3. The [`Caller`] needs the permissions that the tool asks for.
+//! 4. An effect that must happen once is refused the second time within a run.
 //!
-//! Every refusal is a *value*, not a crash: it comes back as a [`ToolError`] the loop feeds
-//! to the model as evidence, so a denied call is a recoverable turn rather than a dead run.
-//! And every invocation runs under the tool's own timeout.
+//! A refusal is not a crash. The model reads it and can go on.
 
 pub mod delegate;
 pub mod typed;
@@ -45,137 +30,98 @@ use thiserror::Error;
 // embedding, record, graph).
 pub use async_trait::async_trait as tool_async_trait;
 
-/// What a tool is allowed to do to the world.
+/// Whether a tool only reads or also changes something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Safety {
-    /// A pure lookup: no side effects. Dispatchable by default.
+    /// The tool only reads. It may run without further permission of the registry.
     ReadOnly,
-    /// Mutates state somewhere. Denied unless the registry opts in.
+    /// The tool changes something. It is refused until the registry allows effects.
     Effectful,
 }
 
-/// Whether repeating an invocation is safe.
+/// Whether the same call may run twice in one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Idempotency {
-    /// Safe to repeat: the same input yields the same effect (or none). The default for
-    /// [`Safety::ReadOnly`].
+    /// The call can be repeated. This is the default for tools that only read.
     Repeatable,
-    /// **Not** safe to repeat. The registry refuses an exact repeat of the same
-    /// `(tool, input)` within a run, and the invocation carries a stable
-    /// [`ToolContext::idempotency_key`] the tool can forward to a backend that dedupes.
+    /// The same call with the same input runs once per run. This is the default for tools that
+    /// change something.
     ///
-    /// **Within a run *and* within the registry's lifetime**, which is the part worth
-    /// stating outright. The default ledger is a map inside the [`ToolRegistry`], so a run
-    /// that checkpointed and resumed against a fresh registry, a new process, after a
-    /// crash, finds its slots open again. The `idempotency_key` is the layer that survives
-    /// that, which is why it exists; [`IdempotencyStore`] is the layer that makes the
-    /// registry's own refusal survive it too.
-    ///
-    /// The default for [`Safety::Effectful`], deliberately: a tool whose author did not
-    /// think about retries gets the behavior that cannot double-charge, double-fire, or
-    /// double-delete. Opt back to [`Repeatable`](Idempotency::Repeatable) explicitly when
-    /// the effect genuinely is.
+    /// The registry remembers the calls in memory. To keep them across a restart, attach an
+    /// [`IdempotencyStore`], or pass [`ToolContext::idempotency_key`] to a service that
+    /// recognizes repeats.
     Once,
 }
 
-/// The machine-readable reason a [`ToolError`] was raised, so a consumer can route on the
-/// outcome, alert on an excessive-agency permission denial, retry a transient timeout on a
-/// repeatable tool, leave a non-repeatable replay alone, without substring-matching the
-/// human message, which the crate is free to reword. Read it via [`ToolError::kind`].
+/// Why a call did not work, in a form your code can check. The text of the error may change in
+/// any version, this does not.
 ///
-/// `#[non_exhaustive]`: matching downstream must carry a wildcard arm, so new outcomes can
-/// be added without a breaking change.
+/// New reasons can be added, so end a `match` with `_`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ToolDenial {
-    /// The name is neither registered nor inside any fallback's declared scope.
+    /// There is no tool with this name.
     UnknownTool,
-    /// The tool is [`Safety::Effectful`] and the registry has not opted in.
+    /// The tool changes something, and the registry does not allow that.
     EffectfulNotAllowed,
-    /// The caller lacks these permissions (sorted), the direct excessive-agency signal a
-    /// SIEM rule should fire on.
+    /// The caller does not have these permissions. Many of them in a short time are worth an
+    /// alert.
     MissingPermissions(Vec<String>),
-    /// An [`Idempotency::Once`] tool was asked to repeat an exact invocation within a run.
+    /// The same call has already run in this run.
     NotRepeatable,
-    /// The run's idempotency ledger is full. Retire a finished run with
-    /// [`ToolRegistry::forget_run`], then retry.
+    /// The registry cannot remember more calls for this run. Release finished runs with
+    /// [`ToolRegistry::forget_run`].
     LedgerFull,
-    /// The invocation exceeded the tool's timeout; whether the effect landed is unknowable.
-    /// For an [`Idempotency::Once`] tool that unknowability burns the slot: the identical
-    /// invocation is refused as [`ToolDenial::NotRepeatable`] for the rest of the run, even
-    /// though [`ToolError::is_retryable`] reports `true`.
+    /// The tool took too long. Nobody knows whether its effect happened, so a call that may run
+    /// once is not repeated.
     TimedOut(Duration),
-    /// The tool rejected the model-supplied input before doing anything, provably no
-    /// effect, so a corrected retry is always free.
+    /// The input of the model did not fit. The tool did nothing, so the model can correct the
+    /// input and call again.
     InvalidInput,
-    /// The tool's own failure. Whether an effect occurred is unknown unless the tool marked
-    /// the error [`retryable`](ToolError::retryable).
+    /// The tool returned an error. Unless the error is marked with [`ToolError::retryable`], its
+    /// effect may have happened.
     Failed,
-    /// The tool **panicked**, and the unwind was caught so the run could continue.
-    ///
-    /// Named apart from [`Failed`](ToolDenial::Failed) because it means something different
-    /// to whoever is on call: a returned error is a tool reporting a condition it anticipated,
-    /// a panic is a bug in the tool reached by input a model chose. Route it to a bug tracker,
-    /// not to a retry.
-    ///
-    /// Treated exactly like [`TimedOut`](ToolDenial::TimedOut) for idempotency: the effect is
-    /// unknowable, so an [`Idempotency::Once`] slot stays burned rather than being handed back.
+    /// The code of the tool panicked. The run goes on. This is a bug in the tool, reached by an
+    /// input that the model chose.
     Panicked,
 }
 
-/// A tool invocation failure (also used for registry denials). `Display` is the actionable
-/// message fed back to the model as evidence, keep it so; [`kind`](ToolError::kind) is the
-/// discriminant a consumer routes on programmatically.
+/// Why a tool call failed or was refused. The model reads the text, so write what it can do
+/// better.
 ///
-/// The message stays at field `.0` for backward compatibility. New code should branch on
-/// [`kind`](ToolError::kind) or [`is_retryable`](ToolError::is_retryable) rather than
-/// grepping the text.
+/// Check [`kind`](Self::kind) in your code, not the text.
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct ToolError(pub String, ToolDenial, bool);
 
 impl ToolError {
-    /// A general tool failure with the given message (kind [`ToolDenial::Failed`]).
+    /// Creates an error for a failure in the tool.
     ///
-    /// The slot-burning default: the registry assumes an [`Idempotency::Once`] effect *may*
-    /// have occurred and refuses a retry within the run. Chain [`retryable`](Self::retryable)
-    /// only when the tool can prove its failure touched nothing.
+    /// The registry assumes that the effect may have happened and refuses the same call a second
+    /// time. Add [`retryable`](Self::retryable) if you know that nothing happened.
     pub fn msg(message: impl Into<String>) -> Self {
         Self(message.into(), ToolDenial::Failed, false)
     }
 
-    /// A failure caused by malformed model-supplied input (kind [`ToolDenial::InvalidInput`]).
-    ///
-    /// Deserialization/validation runs before any effect, so this never burns an
-    /// [`Idempotency::Once`] slot: a model that fixes its input can always retry, instead of
-    /// having its corrected call refused as a repeat.
+    /// Creates an error for an input that does not fit. Return it before the tool does anything.
+    /// The model can then correct the input and call again.
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self(message.into(), ToolDenial::InvalidInput, true)
     }
 
-    /// Mark a [`msg`](Self::msg) failure as having left **no effect**, so a retry within the
-    /// run is allowed instead of refused.
-    ///
-    /// The explicit, per-invocation opt-in a tool uses when it can prove its own failure was
-    /// clean (a request that never left the process, a backend that reported the write was
-    /// rejected). Never silent: an unmarked failure keeps the fail-safe at-most-once posture,
-    /// because the registry cannot tell a clean failure from one that half-applied.
+    /// Says that nothing happened, so the same call may run again. Use it only if you are sure,
+    /// for example because the request never left the process.
     #[must_use]
     pub fn retryable(mut self) -> Self {
         self.2 = true;
         self
     }
 
-    /// Whether a gate refused this call, as opposed to the tool running and failing.
+    /// Returns `true` if one of the checks refused the call, and `false` if the tool ran and
+    /// failed.
     ///
-    /// The distinction is the one an operator alerts on. A refusal means the model asked for
-    /// something it was not allowed to have, an unregistered name, a permission the run does
-    /// not carry, a repeat of a single-execution effect, and a burst of them is an
-    /// excessive-agency signal. A failure means an admitted, authorized call went wrong,
-    /// which is ordinary operational noise.
-    ///
-    /// Folding the two together is how a policy signal gets buried under transient errors, so
-    /// [`telemetry`](crate::telemetry) records them as distinct span outcomes.
+    /// Watch these two separately. Many refusals mean that a model asks for things it may not
+    /// have. Failures are everyday problems.
     #[must_use]
     pub fn is_denial(&self) -> bool {
         matches!(
@@ -188,31 +134,15 @@ impl ToolError {
         )
     }
 
-    /// The machine-readable reason, for programmatic routing.
+    /// Returns the reason in a form your code can check.
     pub fn kind(&self) -> &ToolDenial {
         &self.1
     }
 
-    /// Whether retrying could plausibly succeed as-is or with a corrected call: a bad input,
-    /// a transient timeout on an [`Idempotency::Repeatable`] tool, a ledger freed by
-    /// [`forget_run`](ToolRegistry::forget_run), or a failure the tool marked
-    /// [`retryable`](Self::retryable). A closed refusal, unknown tool, effect posture,
-    /// missing authority, an exact non-repeatable replay, is not.
+    /// Returns `true` if another try could work, possibly with a better input.
     ///
-    /// A timeout on an [`Idempotency::Once`] tool is the exception this answer cannot see:
-    /// the effect is unknowable, so the registry keeps the reserved slot burned and the
-    /// identical `(run, tool, input)` comes back [`ToolDenial::NotRepeatable`]. Vary the
-    /// input, retire the run with [`forget_run`](ToolRegistry::forget_run), or use a new run
-    /// id, the at-most-once guarantee is on the *effect*, not on the attempt.
-    ///
-    /// [`Panicked`](ToolDenial::Panicked) answers `false` where
-    /// [`TimedOut`](ToolDenial::TimedOut) answers `true`, and the difference is worth the
-    /// sentence: a timeout is a circumstance and may not recur, while a panic is
-    /// deterministic given the same input, the same code path with the same argument panics
-    /// again. An automated retry layer that hammers it converts one bug into a loop, so the
-    /// honest answer is "not by retrying". It is still a *failure*, not a refusal: the model
-    /// sees the evidence and may try something else, which is a different decision from a
-    /// caller's retry.
+    /// For a tool that may run once, a timeout also returns `true`, but the registry refuses the
+    /// same call anyway, because the effect may have happened.
     pub fn is_retryable(&self) -> bool {
         match &self.1 {
             ToolDenial::TimedOut(_) | ToolDenial::InvalidInput | ToolDenial::LedgerFull => true,
@@ -326,12 +256,10 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Who a run acts for, and what they are entitled to.
+/// Who a run acts for and what that person or service may do.
 ///
-/// Built once by the consumer from the *human or service that triggered the run*, never
-/// from anything the model produced, and carried into every tool invocation. This is the
-/// object that makes "a tool never runs with more authority than its caller" a checked
-/// property instead of a code-review note.
+/// Create it from your own sign-in, never from something the model wrote. Every tool receives
+/// it.
 ///
 /// ```
 /// use polarstrike_agentic::tool::Caller;
@@ -353,17 +281,11 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// A caller for the run identified by `run_id`, the scope within which idempotency is
-    /// tracked, so it must be unique per run (an investigation id, a campaign step id).
+    /// Creates a caller for one run.
     ///
-    /// **A constant id is not a placeholder that happens to work.** The at-most-once ledger
-    /// keys on `(run_id, tool, input)` and lives as long as the [`ToolRegistry`], so a
-    /// constant, an empty string, a service name, a node name, makes every run share one
-    /// ledger: the first request performs the effect and every identical one after it is
-    /// refused as [`NotRepeatable`](ToolDenial::NotRepeatable), for the life of the process.
-    /// A [`SpendLedger`](crate::ledger::SpendLedger) keyed on the same id sees one run that
-    /// never ends. Nothing here can check it, uniqueness is a fact about your system, not
-    /// about this string, which is why the consequence is written down instead.
+    /// The id has to be different for every run. Effects that may happen once are remembered
+    /// under it. With a fixed id, the second customer would be refused because the first one
+    /// already made the same call.
     pub fn new(run_id: impl Into<String>) -> Self {
         Self {
             run_id: run_id.into(),
@@ -371,23 +293,22 @@ impl Caller {
         }
     }
 
-    /// The realm this run is scoped to. Tools that touch realm data must read it from
-    /// here, never from the model-supplied input.
+    /// Sets the customer or workspace the run belongs to. Tools read it from here and never from
+    /// the input.
     #[must_use]
     pub fn with_realm(mut self, realm: impl Into<String>) -> Self {
         self.realm = Some(realm.into());
         self
     }
 
-    /// The principal (user or service) whose authority the run carries.
+    /// Sets the person or service the run acts for.
     #[must_use]
     pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
         self.principal = Some(principal.into());
         self
     }
 
-    /// The permissions the principal holds. The registry checks a tool's
-    /// [`required_permissions`](Tool::required_permissions) against these.
+    /// Sets what the run may do. The registry compares it with [`Tool::required_permissions`].
     #[must_use]
     pub fn with_permissions<I, S>(mut self, permissions: I) -> Self
     where
@@ -398,27 +319,27 @@ impl Caller {
         self
     }
 
-    /// The run id.
+    /// Returns the id of the run.
     pub fn run_id(&self) -> &str {
         &self.run_id
     }
 
-    /// The realm, when scoped.
+    /// Returns the customer or workspace, if one is set.
     pub fn realm(&self) -> Option<&str> {
         self.realm.as_deref()
     }
 
-    /// The principal, when known.
+    /// Returns the person or service, if one is set.
     pub fn principal(&self) -> Option<&str> {
         self.principal.as_deref()
     }
 
-    /// The held permissions, sorted.
+    /// Returns the permissions in alphabetical order.
     pub fn permissions(&self) -> Vec<&str> {
         self.permissions.iter().map(String::as_str).collect()
     }
 
-    /// Whether this caller holds `permission`.
+    /// Returns `true` if the caller has this permission.
     pub fn has_permission(&self, permission: &str) -> bool {
         self.permissions.contains(permission)
     }
@@ -436,35 +357,23 @@ impl Caller {
     }
 }
 
-/// Where a tool reports spend it performed on the run's behalf.
+/// Collects what a tool spends on a model.
 ///
-/// Most tools spend nothing a model would be billed for, they query a database, hit an
-/// internal API, read a file, and never touch this. It exists for the ones that drive a
-/// model themselves, above all
-/// [`DelegateTool`](crate::tool::delegate::DelegateTool): a specialist sub-agent whose whole
-/// job is to run its own session.
-///
-/// Without it that spend reached **no ceiling at all**. A parent with a 250k-token budget
-/// that delegated five times could spend 1.25M tokens and report almost none of it, because
-/// the child's `Usage` died with the child's outcome, and a
-/// [`SpendLedger`](crate::ledger::SpendLedger), which exists precisely because per-run
-/// ceilings under-count, was reading the same blind figure.
+/// Most tools never need it. [`DelegateTool`](crate::tool::delegate::DelegateTool) uses it, so
+/// that the cost of a specialist counts against the limits of the run that called it.
 #[derive(Debug, Default)]
 pub struct UsageSink {
     reported: Mutex<Usage>,
 }
 
 impl UsageSink {
-    /// An empty sink.
+    /// Creates an empty collection.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Everything reported into this sink so far.
-    ///
-    /// Recovers from a poisoned lock rather than defaulting: spend that was reported really
-    /// happened, and returning zero for it is the direction that costs money.
+    /// Returns everything that was reported so far.
     #[must_use]
     pub fn total(&self) -> Usage {
         *self
@@ -481,11 +390,9 @@ impl UsageSink {
     }
 }
 
-/// What a tool receives alongside its input: the caller's authority plus this specific
-/// invocation's identity.
+/// What a tool receives next to its input: who the run acts for, and which call this is.
 ///
-/// Borrowed for the duration of the call, a tool cannot stash it and act later under an
-/// authority that has since been revoked.
+/// The input comes from the model. This comes from your code, so it can be trusted.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolContext<'a> {
     caller: &'a Caller,
@@ -497,98 +404,73 @@ pub struct ToolContext<'a> {
 }
 
 impl<'a> ToolContext<'a> {
-    /// The caller this invocation acts for.
+    /// Returns who the run acts for.
     pub fn caller(&self) -> &'a Caller {
         self.caller
     }
 
-    /// Report model spend this invocation performed, so the run's ceilings can see it.
-    ///
-    /// Call it from a tool that drives a model of its own. The figures are folded into the
-    /// session's [`Usage`] with [`merge_spend`](Usage::merge_spend), the bill, not the loop
-    /// shape, so `max_total_tokens`, `max_cost_micros` and any attached
-    /// [`SpendLedger`](crate::ledger::SpendLedger) all count it.
-    ///
-    /// A tool that spends nothing billable ignores this entirely, which is nearly all of
-    /// them.
+    /// Reports what the tool spent on a model. It then counts against the limits of the run.
     pub fn report_usage(&self, usage: &Usage) {
         self.usage.add(usage);
     }
 
-    /// The realm this run is scoped to, when scoped. **Read tenancy from here**, never
-    /// from the model-supplied input, a model can write any realm id it likes.
+    /// Returns the customer or workspace of the run.
+    ///
+    /// Use this to select data. A model can write any name into its input.
     pub fn realm(&self) -> Option<&'a str> {
         self.caller.realm()
     }
 
-    /// The principal whose authority this invocation carries.
+    /// Returns the person or service the run acts for.
     pub fn principal(&self) -> Option<&'a str> {
         self.caller.principal()
     }
 
-    /// The run this invocation belongs to.
+    /// Returns the id of the run.
     pub fn run_id(&self) -> &'a str {
         self.caller.run_id()
     }
 
-    /// The tool name being dispatched, useful to a fallback tool serving several names.
+    /// Returns the name the model asked for. A tool that serves several names can tell them
+    /// apart with it.
     pub fn tool(&self) -> &'a str {
         self.tool
     }
 
-    /// Whether the caller holds `permission`. The registry has already checked the tool's
-    /// declared requirements; use this for a finer, input-dependent check.
+    /// Returns `true` if the caller has this permission.
+    ///
+    /// The permissions from [`Tool::required_permissions`] are already checked. Use this for a
+    /// check that depends on the input.
     pub fn has_permission(&self, permission: &str) -> bool {
         self.caller.has_permission(permission)
     }
 
-    /// A short, stable key for this exact `(run, tool, input)`, forward it to a backend that
-    /// supports idempotent writes (an `Idempotency-Key` header, a dedupe column) so a
-    /// retry at *any* layer collapses rather than double-executing.
+    /// Returns a short key that is the same for the same run, tool and input. Pass it to a
+    /// service that recognizes repeated requests, for example as the header `Idempotency-Key`.
     ///
-    /// **It is a 128-bit non-cryptographic digest, and the input it digests comes from the
-    /// model.** That is the right tool for the job it is named for: an accidental retry, a
-    /// transport hiccup, a decorator, a redelivery, repeats the *identical* input, so any
-    /// deterministic function collapses it. It is not a defence against someone steering the
-    /// tool input, and in this crate the model's output is untrusted by construction. FNV is
-    /// cheap to collide on purpose; downstream, two calls sharing a key means the backend
-    /// answers the second from the first's result, which suppresses an operation rather than
-    /// duplicating one.
-    ///
-    /// This crate's own [`Idempotency::Once`] never compares this value, it compares the
-    /// full string below, so the gate is unaffected either way. If your backend accepts the
-    /// length, forward [`idempotency_fingerprint`](ToolContext::idempotency_fingerprint)
-    /// instead: it is the identity itself, so it cannot collide at all.
+    /// It protects against accidental repeats. It is not a cryptographic hash, so someone who
+    /// controls the input could create two calls with the same key. If that matters, use
+    /// [`idempotency_fingerprint`](Self::idempotency_fingerprint).
     pub fn idempotency_key(&self) -> &'a str {
         self.idempotency_key
     }
 
-    /// The full `(run, tool, canonical input)` identity this invocation dedupes on, what
-    /// [`idempotency_key`](ToolContext::idempotency_key) is a digest OF, and what this crate's
-    /// own at-most-once gate actually compares.
+    /// Returns the run, the tool and the input as one text. Two different calls never have the
+    /// same one.
     ///
-    /// Collision-free by construction, because it is not a hash: two invocations share it only
-    /// if they are the same run, the same tool and the same input. Use it where the short key's
-    /// non-cryptographic digest is not good enough and the backend will take the length, a
-    /// dedupe column, say, rather than a header with a 255-character cap.
-    ///
-    /// It reveals nothing the tool does not already hold: its own input, its own name, and the
-    /// run id already on [`run_id`](ToolContext::run_id).
+    /// It can be long, so it fits a column of a database better than a header. It contains the
+    /// input of the tool.
     pub fn idempotency_fingerprint(&self) -> &'a str {
         self.idempotency_fingerprint
     }
 
-    /// The repeat policy the tool declared.
+    /// Returns whether this call may be repeated.
     pub fn idempotency(&self) -> Idempotency {
         self.idempotency
     }
 
-    /// An owned snapshot, for a handler that cannot hold the borrow, notably the boxed
-    /// futures behind [`TypedTool`](crate::tool::typed::TypedTool).
-    ///
-    /// The snapshot is a *copy of the authority as it stood at dispatch*. It confers
-    /// nothing extra: a tool that stashes one and acts later is acting on stale authority,
-    /// which is exactly why the borrowed form is the default.
+    /// Returns a copy that you can keep, for example for a spawned task.
+    /// [`TypedTool`](crate::tool::typed::TypedTool) uses it.
     pub fn to_invocation(&self) -> Invocation {
         Invocation {
             caller: self.caller.clone(),
@@ -599,70 +481,74 @@ impl<'a> ToolContext<'a> {
     }
 }
 
-/// An owned [`ToolContext`], produced by [`ToolContext::to_invocation`].
+/// A [`ToolContext`] that owns its values. The function of a
+/// [`TypedTool`](crate::tool::typed::TypedTool) receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     /// Who the run acts for.
     pub caller: Caller,
-    /// The tool name being dispatched.
+    /// The name the model asked for.
     pub tool: String,
-    /// The stable key for this exact `(run, tool, input)`.
+    /// A key that is the same for the same run, tool and input.
     pub idempotency_key: String,
-    /// The repeat policy the tool declared.
+    /// Whether this call may be repeated.
     pub idempotency: Idempotency,
 }
 
 impl Invocation {
-    /// The realm this run is scoped to. Read tenancy from here, never from the input.
+    /// Returns the customer or workspace of the run. Use this to select data, never the input.
     pub fn realm(&self) -> Option<&str> {
         self.caller.realm()
     }
 
-    /// The principal whose authority this invocation carries.
+    /// Returns the person or service the run acts for.
     pub fn principal(&self) -> Option<&str> {
         self.caller.principal()
     }
 
-    /// The run this invocation belongs to.
+    /// Returns the id of the run.
     pub fn run_id(&self) -> &str {
         self.caller.run_id()
     }
 
-    /// Whether the caller holds `permission`.
+    /// Returns `true` if the caller has this permission.
     pub fn has_permission(&self, permission: &str) -> bool {
         self.caller.has_permission(permission)
     }
 }
 
-/// One allow-listable capability the model may request.
+/// Something a model may ask your code to do.
+///
+/// Implement it for tools that hold a connection or need full control. For a function with a
+/// typed input, [`TypedTool`](crate::tool::typed::TypedTool) is shorter.
 #[async_trait]
 pub trait Tool: Send + Sync {
-    /// The dispatch name (what the model writes in `"tool"`).
+    /// Returns the name the model uses to call the tool.
     fn name(&self) -> &str;
 
-    /// One catalog line for the system prompt: input shape and what it returns, e.g.
-    /// `` `rule_history {"rule_id": "<id>"} → how this rule's past alerts were dispositioned` ``.
+    /// Returns the line that describes the tool in the system prompt: the fields of the input
+    /// and what comes back.
+    ///
+    /// The model chooses its tools by this text, so it is worth some care.
     fn catalog_line(&self) -> String;
 
-    /// The tool's safety class. Defaults to read-only; declare honestly, the registry
-    /// enforces it.
+    /// Returns whether the tool changes something. The default is [`Safety::ReadOnly`].
+    ///
+    /// The framework cannot look into your code. If the tool sends, writes or deletes anything,
+    /// return [`Safety::Effectful`].
     fn safety(&self) -> Safety {
         Safety::ReadOnly
     }
 
-    /// Permissions the caller must hold for this tool to run. Empty (the default) means
-    /// the tool needs nothing beyond being registered, correct for a pure lookup over
-    /// data the run already has, and wrong for anything that reaches further.
+    /// Returns the permissions the caller needs. The default is none.
     ///
-    /// The registry checks these against [`Caller::permissions`] **before** invoking, and
-    /// a shortfall becomes model-facing evidence naming exactly what was missing.
+    /// They are checked before the tool runs. If one is missing, the model reads which one.
     fn required_permissions(&self) -> Vec<&str> {
         Vec::new()
     }
 
-    /// Whether repeating this invocation is safe. Defaults to [`Idempotency::Repeatable`]
-    /// for [`Safety::ReadOnly`] and [`Idempotency::Once`] for [`Safety::Effectful`], the
-    /// fail-safe direction for a tool whose author has not decided.
+    /// Returns whether the same call may run twice in a run. By default it may if the tool only
+    /// reads, and may not if it changes something.
     fn idempotency(&self) -> Idempotency {
         match self.safety() {
             Safety::ReadOnly => Idempotency::Repeatable,
@@ -670,28 +556,26 @@ pub trait Tool: Send + Sync {
         }
     }
 
-    /// Per-invocation timeout (default 30 s).
+    /// Returns how long a call may take. The default is 30 seconds.
     fn timeout(&self) -> Duration {
         Duration::from_secs(30)
     }
 
-    /// The JSON Schema for this tool's input, used by native tool-calling transports.
-    /// Defaults to a permissive object; typed tools (the `schema` feature) override it
-    /// with a derived schema.
+    /// Returns the JSON Schema of the input. Only native function calling uses it. The default
+    /// accepts any object.
     fn parameters(&self) -> Value {
         json!({ "type": "object", "additionalProperties": true })
     }
 
-    /// Execute with the model-supplied input and the caller's authority.
+    /// Does the work.
     ///
-    /// `input` is **untrusted**, validate it yourself and return a [`ToolError`] with an
-    /// actionable message on bad shapes. `context` is trusted: it comes from the consumer,
-    /// not the model, and is where tenancy and identity must be read from.
+    /// `input` was written by a model, so check it. `context` comes from your code, so read the
+    /// customer and the permissions from there.
     ///
     /// # Errors
     ///
-    /// A [`ToolError`] describing what went wrong, in terms the model can act on. Failures
-    /// are evidence, not crashes, the loop continues with reduced evidence.
+    /// Return a [`ToolError`] that says what went wrong and what the model can do about it. The
+    /// run goes on.
     async fn invoke(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError>;
 }
 
@@ -706,81 +590,44 @@ const DEFAULT_LEDGER_CAP: usize = 4096;
 /// Default cap on the number of runs tracked at once in the idempotency ledger.
 const DEFAULT_TRACKED_RUNS: usize = 4096;
 
-/// The outcome of trying to reserve an [`Idempotency::Once`] slot.
-///
-/// `#[non_exhaustive]`: an [`IdempotencyStore`] matches on this, and the set can grow.
+/// The answer of an [`IdempotencyStore`] to the question whether a call may run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reservation {
-    /// Not seen before in this run, reserved, proceed to execute.
+    /// The call is new. It is now remembered and may run.
     Fresh,
-    /// This exact invocation already ran (or is running) in this run.
+    /// The same call has already run, or is running at the moment.
     Duplicate,
-    /// This run has reached its per-run fingerprint cap.
+    /// No more calls can be remembered for this run.
     RunFull,
-    /// The registry is already tracking its cap of concurrent runs.
+    /// No more runs can be remembered.
     TooManyRuns,
-    /// The store could not answer, its backend was unreachable, timed out, or errored.
-    ///
-    /// The registry **refuses the call**. An at-most-once gate that cannot check has to
-    /// fail closed: answering "fresh" on an unreachable store turns every outage into a
-    /// window where every effect can fire twice, and that is precisely the moment a retry
-    /// storm is most likely. A refusal reaches the model as recoverable evidence; a double
-    /// charge does not come back.
+    /// The store did not answer. The call is refused, because it might be a repeat.
     Unavailable {
-        /// What went wrong, for the operator reading the refusal.
+        /// What went wrong.
         reason: String,
     },
 }
 
-/// Where the at-most-once ledger lives, when it must outlive the process.
+/// Remembers which effects have happened, in a place that survives a restart.
 ///
-/// The registry's built-in ledger is an in-memory map, which means the at-most-once
-/// guarantee held for exactly as long as one `ToolRegistry` did. That is a real gap rather
-/// than a theoretical one, because [`SessionCheckpoint`](crate::session::SessionCheckpoint)
-/// exists so a run can pause here and resume *there*: a run that crashed after firing an
-/// effectful tool and resumed in a fresh process found every slot open again and could fire
-/// it a second time. The crash is also the likeliest moment for it, the effect landed, the
-/// record of it did not.
+/// The registry keeps this list in memory by default. If a process stops right after a payment
+/// and the run continues elsewhere, the new process would not know about the payment. Attach a
+/// store over your database with [`ToolRegistry::with_idempotency_store`].
 ///
-/// Attach one with [`ToolRegistry::with_idempotency_store`]. It **replaces** the in-memory
-/// ledger rather than layering over it: two ledgers answering one question is two places for
-/// the answer to differ, and the caps ([`ToolRegistry::with_idempotency_ledger_cap`] and
-/// [`ToolRegistry::with_tracked_run_cap`]) stop applying, a durable store owns its own
-/// bounds and can report [`Reservation::RunFull`] or [`Reservation::TooManyRuns`] on its own
-/// terms.
-///
-/// # The fingerprint carries the tool input
-///
-/// `reserve` is handed the full identity, run id, tool name, and the canonicalized input,
-/// because comparing full strings is what keeps a hash collision from refusing a legitimate
-/// call. **That string contains whatever the model passed the tool**, so a store that
-/// persists it is persisting tool arguments: hash it before writing (a cryptographic hash,
-/// not the non-cryptographic one this crate uses internally) unless the payload is
-/// something you would keep anyway. The crate hands
-/// over the identity; how to represent it durably is the store's decision.
-///
-/// # Retention
-///
-/// There is no `forget_run` here on purpose. [`ToolRegistry::forget_run`] exists to bound an
-/// in-memory map; a durable store has its own retention policy, and the right lifetime for a
-/// row asserting "this effect already happened" is a question about the effect, not about
-/// this crate.
+/// The store replaces the list in memory. It receives the input of the tools as part of
+/// `fingerprint`, so protect it like the data itself, and decide yourself when to delete old
+/// entries.
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
-    /// Reserve `fingerprint` for `run_id`, returning whether this invocation may proceed.
+    /// Remembers the call if it is new, and answers whether it may run.
     ///
-    /// Must be atomic against a concurrent call with the same arguments: exactly one of them
-    /// gets [`Reservation::Fresh`]. A read-then-write that is not atomic re-opens the double
-    /// execution this exists to stop, under precisely the concurrency it is meant to survive.
+    /// Do both in one step, for example with a unique index. If two processes ask at the same
+    /// time, only one may get [`Reservation::Fresh`].
     async fn reserve(&self, run_id: &str, fingerprint: &str) -> Reservation;
 
-    /// Release a reservation whose invocation provably left no effect, so a corrected retry
-    /// can run.
-    ///
-    /// Called only for failures the crate can prove were clean, a rejected input, or a
-    /// failure the tool itself declared effectless. A timeout never releases: its effect is
-    /// unknowable, and the burned slot is the safe reading.
+    /// Forgets a call that certainly had no effect, so that it can run again. It is not called
+    /// after a timeout.
     async fn release(&self, run_id: &str, fingerprint: &str);
 }
 
@@ -832,7 +679,7 @@ impl IdempotencyLedger {
     }
 }
 
-/// The allow-list: named tools, catalog rendering, and guarded dispatch.
+/// The list of tools a run may use. Nothing outside this list can run.
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     allow_effectful: bool,
@@ -876,37 +723,19 @@ impl std::fmt::Debug for ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// An empty registry (read-only posture: effectful tools are denied).
+    /// Creates an empty list. Tools that change something are refused.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Opt in to dispatching [`Safety::Effectful`] tools. A deliberate, visible switch.
+    /// Allows tools that change something.
     #[must_use]
     pub fn allow_effectful(mut self) -> Self {
         self.allow_effectful = true;
         self
     }
-    /// Whether dispatching from this registry can cause an effect.
-    ///
-    /// True when the registry both permits effectful tools and holds one, either registered
-    /// or as the [`with_fallback`](Self::with_fallback) tool, which resolves into the same
-    /// gates and so counts the same.
-    ///
-    /// This exists for the type that is a tool AND holds a registry: a
-    /// [`DelegateTool`](crate::tool::delegate::DelegateTool) has to answer [`Tool::safety`] for the
-    /// specialist it drives, and the honest answer is what that specialist's registry can do.
-    /// It composes for free, a delegate nested inside the child registry answers this same
-    /// question about its own child, so `any` walks the whole tree.
-    ///
-    /// It is deliberately the conjunction. A registry that permits effects but holds none
-    /// cannot cause one, and a registry holding an effectful tool without
-    /// [`allow_effectful`](Self::allow_effectful) refuses it at dispatch.
-    ///
-    /// The fallback counts whenever the fallback tool itself is effectful, without asking
-    /// whether its declared name set is reachable. That errs one way on purpose:
-    /// over-declaring costs an `allow_effectful` somebody has to write, and under-declaring
-    /// costs the gate.
+    /// Returns `true` if a call through this registry can change something. That needs both:
+    /// effects are allowed, and at least one tool has them.
     #[must_use]
     pub fn permits_effects(&self) -> bool {
         self.allow_effectful
@@ -920,67 +749,40 @@ impl ToolRegistry {
                     .is_some_and(|fallback| fallback.tool.safety() == Safety::Effectful))
     }
 
-    /// Cap the distinct [`Idempotency::Once`] invocations remembered per run (default 4096).
+    /// Limits how many calls are remembered per run. The default is 4,096, the minimum 1.
     ///
-    /// When a run hits the cap, a further effectful call is **refused** with a model-facing
-    /// [`ToolDenial::LedgerFull`] rather than evicting an older fingerprint, evicting would
-    /// re-open the double-execution the ledger prevents. A cap of `0` is clamped to `1`.
-    ///
-    /// Applies to the built-in in-memory ledger only: an [`IdempotencyStore`] owns its own
-    /// bounds.
+    /// When the limit is reached, further calls with effects are refused. Old entries are never
+    /// dropped, because a call could then run twice. This applies to the list in memory, not to
+    /// your own store.
     #[must_use]
     pub fn with_idempotency_ledger_cap(mut self, per_run_cap: usize) -> Self {
         self.per_run_cap = per_run_cap.max(1);
         self
     }
 
-    /// Keep the at-most-once ledger in `store` instead of in memory, so the guarantee
-    /// survives the process.
-    ///
-    /// The built-in ledger is a map inside this registry, which means at-most-once held for
-    /// exactly as long as this registry did. A run that checkpointed, crashed, and resumed
-    /// in a fresh process found every slot open again, and a crash right after an effect
-    /// fired, before its record was written, is the likeliest way to get there.
-    ///
-    /// Read [`IdempotencyStore`] before attaching one: it **replaces** the in-memory ledger
-    /// rather than layering over it, the per-run and per-registry caps stop applying, and
-    /// the fingerprint it is handed contains the tool's input.
+    /// Remembers calls in your own store, so that a restart does not repeat an effect. It
+    /// replaces the list in memory and its limits.
     #[must_use]
     pub fn with_idempotency_store(mut self, store: Arc<dyn IdempotencyStore>) -> Self {
         self.store = Some(store);
         self
     }
-    /// Cap the number of runs tracked at once for idempotency (default 4096).
+    /// Limits how many runs are remembered at the same time. The default is 4,096, the minimum
+    /// 1.
     ///
-    /// A long-lived shared registry accumulates one ledger per run it serves; this bounds
-    /// that. Past the cap a *new* run's first effectful call is refused until a finished run
-    /// is retired with [`forget_run`](Self::forget_run). A cap of `0` is clamped to `1`.
-    ///
-    /// **These caps count entries, not bytes.** An entry is the invocation *identity*, run,
-    /// tool, and the canonical input, because comparing the identity is what makes a
-    /// duplicate exact and a legitimate call impossible to refuse by accident. The input half
-    /// is chosen by the model, and bounded only by
-    /// [`Bounds::max_reply_bytes`](crate::bounds::Bounds::max_reply_bytes), which defaults to
-    /// 32 MiB. So the product of the two caps bounds how many identities are resident, and
-    /// the memory that costs is that number times an input size this crate does not pick.
-    ///
-    /// For a workload with large tool inputs, lower these caps, retire runs promptly, or
-    /// attach an [`IdempotencyStore`], a durable store is handed the same string and is free
-    /// to hash it, which the in-memory ledger deliberately does not do.
+    /// Each entry contains the input of its call. If your tools receive large inputs, set a
+    /// lower limit.
     #[must_use]
     pub fn with_tracked_run_cap(mut self, max_runs: usize) -> Self {
         self.max_runs = max_runs.max(1);
         self
     }
 
-    /// Retire `run_id` from the idempotency ledger, freeing all its slots.
+    /// Forgets the calls of a run that has ended.
     ///
-    /// A registry that outlives any single run, one shared behind an `Arc` by a graph node
-    /// or a delegate, **must** call this when a run genuinely ends, or the ledger fills and
-    /// later runs are refused. It is the only safe way to reclaim ledger space: the registry
-    /// never evicts on its own, because dropping a live run's fingerprint would re-open the
-    /// exact double-execution [`Idempotency::Once`] exists to stop. Retiring a run that later
-    /// resumes under the same id re-opens its slots, retire only truly finished runs.
+    /// If you keep one registry for the whole life of a service, call this after each run.
+    /// Otherwise the list fills up, and then calls with effects are refused in every new run. Do
+    /// not call it for a run that is only paused.
     pub fn forget_run(&self, run_id: &str) {
         self.executed
             .lock()
@@ -989,23 +791,10 @@ impl ToolRegistry {
             .remove(run_id);
     }
 
-    /// How many runs the idempotency ledger is holding, against the cap set by
-    /// [`with_tracked_run_cap`](Self::with_tracked_run_cap).
+    /// Returns how many runs are remembered.
     ///
-    /// **Export this.** Nothing retires a run automatically, the registry cannot, because it
-    /// does not know whether a run is finished or merely paused, and evicting a live one would
-    /// re-open the double-execution the ledger exists to stop. So a long-lived service that
-    /// never calls [`forget_run`](Self::forget_run) accumulates one entry per run until it
-    /// reaches the cap, and then **every new run's first effectful call is refused**.
-    ///
-    /// That is a hard outage whose first symptom is refused effects, arriving after however
-    /// many runs it takes, thousands, in production, long after the code that forgot to
-    /// retire them shipped. The ceiling is correct and the failure is fail-closed; what was
-    /// missing is any way to watch it approach. A gauge on this number, alarmed well below the
-    /// cap, turns a cliff into a warning.
-    ///
-    /// Returns `0` for a registry attached to an [`IdempotencyStore`], which keeps no ledger
-    /// here and bounds itself on its own terms.
+    /// Show it in your monitoring. If it only ever grows, a call of
+    /// [`forget_run`](Self::forget_run) is missing.
     #[must_use]
     pub fn tracked_runs(&self) -> usize {
         if self.store.is_some() {
@@ -1018,33 +807,24 @@ impl ToolRegistry {
             .len()
     }
 
-    /// The cap [`tracked_runs`](Self::tracked_runs) is measured against, so an operator can
-    /// alarm on the ratio without hard-coding a number this crate may change.
+    /// Returns how many runs can be remembered, to compare with
+    /// [`tracked_runs`](Self::tracked_runs).
     #[must_use]
     pub const fn tracked_run_cap(&self) -> usize {
         self.max_runs
     }
 
-    /// Register a tool under its own name (replacing any previous registration).
+    /// Adds a tool. A tool with the same name is replaced.
     pub fn register(mut self, tool: impl Tool + 'static) -> Self {
         self.tools.insert(tool.name().to_string(), Arc::new(tool));
         self
     }
 
-    /// Register a fallback for a **declared set** of unregistered names.
+    /// Sends calls for the names you list to one tool. The name the model used is in the field
+    /// `tool` of the input.
     ///
-    /// The motivating case is real and measured: weak local models routinely invoke an
-    /// installed tool by its bare name (`{"action":"nmap","args":[…]}`) instead of wrapping
-    /// it in a generic run-tool, and a flat "unknown tool" rejection converts a real
-    /// engagement into a dead spin. So the call is routed to `tool` with the invoked name
-    /// injected as `input.tool`, and the run-tool-style delegate executes it.
-    ///
-    /// **The name set is what keeps the allow-list closed.** An earlier design took no
-    /// names and served *any* unregistered name, which meant a model could name an
-    /// arbitrary action and reach an effectful execution path, the allow-list existed but
-    /// admitted everything. Pass the inventory you actually intend to expose (the node's
-    /// installed tools, the arsenal for this engagement); anything outside it is refused
-    /// with the usual model-facing error.
+    /// Use it when a model keeps asking for `nmap` or `curl` although you have one tool that
+    /// runs commands. List only the names you really offer. All others are still refused.
     ///
     /// ```
     /// use polarstrike_agentic::tool::{Safety, Tool, ToolContext, ToolError, ToolRegistry};
@@ -1058,7 +838,7 @@ impl ToolRegistry {
     ///         "run_tool"
     ///     }
     ///     fn catalog_line(&self) -> String {
-    ///         "run_tool {\"tool\":\"<name>\"} → the tool's output".into()
+    ///         "run_tool {\"tool\":\"<name>\"}: the output of the tool".into()
     ///     }
     ///     fn safety(&self) -> Safety {
     ///         Safety::Effectful
@@ -1075,7 +855,7 @@ impl ToolRegistry {
     /// let registry = ToolRegistry::new()
     ///     .allow_effectful()
     ///     .register(RunTool)
-    ///     // Only these bare names route to run_tool. `rm` does not.
+    ///     // Only these names go to run_tool. `rm` does not.
     ///     .with_fallback(RunTool, ["nmap", "httpx", "nuclei"]);
     ///
     /// assert_eq!(registry.fallback_names(), vec!["httpx", "nmap", "nuclei"]);
@@ -1097,13 +877,12 @@ impl ToolRegistry {
         self
     }
 
-    /// The registered names, sorted.
+    /// Returns the names of the registered tools in alphabetical order.
     pub fn names(&self) -> Vec<&str> {
         self.tools.keys().map(String::as_str).collect()
     }
 
-    /// The unregistered names the fallback is allowed to serve, sorted. Empty when no
-    /// fallback is configured.
+    /// Returns the names you listed for the fallback in alphabetical order.
     pub fn fallback_names(&self) -> Vec<&str> {
         self.fallback
             .as_ref()
@@ -1111,12 +890,11 @@ impl ToolRegistry {
             .unwrap_or_default()
     }
 
-    /// Every name this registry will dispatch, registered plus fallback-declared, sorted
-    /// and deduplicated.
+    /// Returns every name that can run: the registered tools and the names of the fallback.
     ///
-    /// This is the exact allow-list to hand
-    /// [`JsonProtocol::with_tool_names`](crate::protocol::JsonProtocol::with_tool_names),
-    /// so the parser's leniency can never exceed what the registry will actually run.
+    /// Give this list to
+    /// [`JsonProtocol::with_tool_names`](crate::protocol::JsonProtocol::with_tool_names).
+    /// [`AgenticBuilder`](crate::agentic_runner::AgenticBuilder) does it for you.
     pub fn dispatchable_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self
             .names()
@@ -1128,9 +906,10 @@ impl ToolRegistry {
         names
     }
 
-    /// OpenAI-style function specs for every registered tool, the wire shape native
-    /// tool-calling transports send. Pair with a finish-function spec (e.g.
-    /// [`crate::provider::openai::conclude_function_spec`]) so the model can also end.
+    /// Returns the registered tools in the form that function calling needs.
+    ///
+    /// The model also needs a way to conclude, so use
+    /// [`native_toolset`](crate::agentic_runner::native_toolset), which adds it.
     pub fn native_specs(&self) -> Vec<Value> {
         self.tools
             .values()
@@ -1147,7 +926,7 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// The catalog block for the system prompt: one line per registered tool.
+    /// Returns the description of all tools for the system prompt, one line each.
     pub fn catalog(&self) -> String {
         self.tools
             .values()
@@ -1156,22 +935,12 @@ impl ToolRegistry {
             .join("\n")
     }
 
-    /// Dispatch one invocation under `caller`'s authority: allow-list, effect, permission
-    /// and repeat checks, then execution under the tool's timeout.
+    /// Checks a call and runs the tool. A [`Runner`](crate::runner::Runner) does this for you.
     ///
     /// # Errors
     ///
-    /// A [`ToolError`] for an unknown name, an effectful tool without
-    /// [`allow_effectful`](Self::allow_effectful), a permission the caller lacks, a
-    /// disallowed repeat of an [`Idempotency::Once`] tool, a timeout, or the tool's own
-    /// failure. Every variant is model-facing evidence, feed it back and the loop
-    /// continues.
-    ///
-    /// With the `tracing` feature on, this emits the `execute_tool` span
-    /// (`crate::telemetry::tool_span`), here rather than in the
-    /// [`Runner`](crate::runner::Runner), so a tool dispatched straight from a workflow node
-    /// or from a consumer's own code is instrumented on the same terms as one the model
-    /// asked for.
+    /// Returns a [`ToolError`] if one of the checks refuses the call, if the tool takes too
+    /// long, or if it fails. Give it to the model as the result.
     pub async fn dispatch(
         &self,
         name: &str,
@@ -1186,24 +955,16 @@ impl ToolRegistry {
             .await
     }
 
-    /// Dispatch `name` through the four gates, accumulating any spend the tool reports into
+    /// Does the same as [`dispatch`](Self::dispatch) and adds what the tool spent on a model to
     /// `usage`.
     ///
-    /// The same gates and the same evidence as [`dispatch`](ToolRegistry::dispatch), the
-    /// only difference is that spend a tool declares through
-    /// [`ToolContext::report_usage`] survives the call instead of being dropped. That matters
-    /// for exactly one shape of tool, and it is a shape this crate ships:
-    /// [`DelegateTool`](crate::tool::delegate::DelegateTool) drives a whole child session,
-    /// and before this its tokens reached **no ceiling at all**, not the parent's
-    /// `max_total_tokens`, not its `max_cost_micros`, and not a
-    /// [`SpendLedger`](crate::ledger::SpendLedger), which exists precisely because per-run
-    /// ceilings under-count.
+    /// Use it when you drive a session yourself and one of your tools is a
+    /// [`DelegateTool`](crate::tool::delegate::DelegateTool). With [`dispatch`](Self::dispatch),
+    /// that cost would be lost.
     ///
     /// # Errors
     ///
-    /// A [`ToolError`] for every refusal (unknown name, effect not opted into, missing
-    /// permission, non-repeatable replay, ledger unavailable) and every failure the tool
-    /// itself returns. Refusals are evidence, not run failures.
+    /// Returns the same errors as [`dispatch`](Self::dispatch).
     pub async fn dispatch_reporting(
         &self,
         name: &str,

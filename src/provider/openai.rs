@@ -1,8 +1,7 @@
-//! The OpenAI-compatible adapter: `POST {base}/chat/completions`, `GET {base}/models`.
+//! Models behind an API in the style of OpenAI. Ollama, vLLM, LM Studio and many hosted services
+//! use it too.
 //!
-//! This is the lingua-franca wire shape (OpenAI, Azure OpenAI gateways, Ollama, vLLM,
-//! LM Studio, llama.cpp servers, most proxies). Ported from a production transport;
-//! transient transport failures retry with capped exponential backoff.
+//! For known services, the functions in `known` fill in the address.
 
 use super::BuildHttpClient;
 use std::time::Duration;
@@ -14,21 +13,19 @@ use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::Message;
 use crate::secret::SecretString;
 
-/// This adapter's [`Provider::id`].
+/// The name in the record: `openai_compat`.
 pub const PROVIDER_ID: &str = "openai_compat";
 
-/// An OpenAI-compatible endpoint.
-///
-/// # Examples
+/// A server that understands `/chat/completions` in the style of OpenAI.
 ///
 /// ```
 /// use polarstrike_agentic::provider::known;
 /// use polarstrike_agentic::provider::openai::OpenAiCompat;
 ///
-/// // Any server that speaks the OpenAI wire, here a keyless vLLM server.
+/// // Any server with an API in the style of OpenAI, here vLLM without a key.
 /// let local = OpenAiCompat::new("http://localhost:8000/v1", None);
 ///
-/// // The `known` catalog pins the base URL of the common hosted ones.
+/// // For known services, the address is filled in for you.
 /// let hosted = known::openai(std::env::var("OPENAI_API_KEY").unwrap_or_default());
 /// ```
 #[derive(Debug, Clone)]
@@ -46,12 +43,8 @@ pub struct OpenAiCompat {
 }
 
 impl OpenAiCompat {
-    /// An adapter for `base_url` (e.g. `https://api.openai.com/v1`,
-    /// `http://127.0.0.1:11434/v1`). Pass a ready API key or `None` for keyless local
-    /// endpoints, resolving key references from a secret store is the consumer's job.
-    ///
-    /// The key is contained in a [`SecretString`] the moment it arrives, so it cannot reach
-    /// a log through this adapter's `Debug`.
+    /// Creates one for an address such as `https://api.openai.com/v1`. Pass `None` if no key is
+    /// needed.
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
@@ -66,12 +59,11 @@ impl OpenAiCompat {
         }
     }
 
-    /// Constrain every reply to the ACTION shape via a JSON schema that REQUIRES the `action`
-    /// field (`response_format: {"type":"json_schema", ...}`). Plain JSON mode only guarantees a
-    /// JSON object, a weak model can still emit `{"reasoning":...}` with no `action`, which the
-    /// protocol rejects. Requiring `action` (with optional `tool`/`input`, additional keys allowed
-    /// for `conclude`) forces even small local models into a parseable tool/conclude call each turn.
-    /// OpenAI/Azure and recent Ollama/vLLM honor `json_schema`; use for the ACTION loop only.
+    /// Asks the server to allow only replies with an `action`.
+    ///
+    /// Small local models then make fewer mistakes. The server has to support `json_schema`. Use
+    /// it for runs, not for an [`Extractor`](crate::extract::Extractor), whose replies have no
+    /// action.
     #[must_use]
     pub fn with_json_mode(mut self) -> Self {
         self.response_format = Some(json!({
@@ -94,19 +86,18 @@ impl OpenAiCompat {
         self
     }
 
-    /// Switch to native function-calling: `specs` (e.g. from
-    /// [`ToolRegistry::native_specs`](crate::tool::ToolRegistry::native_specs) plus
-    /// [`conclude_function_spec`]) ride as the request's `tools`, and `tool_calls`
-    /// replies are normalized back into the kernel's JSON action shape, so models tuned
-    /// for function calling emit reliable structured calls while the session and
-    /// protocol stay unchanged. Assumes the protocol's default verbs (`tool`/`conclude`).
+    /// Sends your tools for function calling. Get the list from
+    /// [`native_toolset`](crate::agentic_runner::native_toolset), and call
+    /// [`AgenticBuilder::native_tools`](crate::agentic_runner::AgenticBuilder::native_tools) on the
+    /// run.
     #[must_use]
     pub fn with_native_tools(mut self, specs: Vec<Value>) -> Self {
         self.native_tools = Some(specs);
         self
     }
 
-    /// Override the whole-request timeout (default 120 s).
+    /// Changes how long a call may take. The default is 120 seconds. A large local model can
+    /// need more.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.http = reqwest::Client::builder()
@@ -115,19 +106,10 @@ impl OpenAiCompat {
         self
     }
 
-    /// Use a caller-supplied HTTP client instead of the built-in one.
+    /// Uses your own HTTP client, for example with a proxy or a private certificate authority.
     ///
-    /// The seam for everything a network requires and this crate cannot guess: a private
-    /// CA bundle, a corporate egress proxy, client certificates for mTLS, connection-pool
-    /// tuning, or tracing middleware. Without it those are unreachable, an adapter that
-    /// builds its own client privately cannot be deployed inside an estate that mandates any
-    /// of them, whatever else the crate gets right.
-    ///
-    /// The client is used verbatim, **including its timeout**, which replaces this
-    /// adapter's default. Build the timeout into the client you pass.
-    ///
-    /// Order matters against [`with_timeout`](Self::with_timeout): that method builds a
-    /// FRESH client, so calling it afterwards discards the one passed here.
+    /// Its time limit replaces the one of this crate, so set one. Do not call
+    /// [`with_timeout`](Self::with_timeout) afterwards, because that creates a new client.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Ok(http);
@@ -146,14 +128,15 @@ impl OpenAiCompat {
             .map_err(|why| super::transport_error(why))
     }
 
-    /// Override how many times a pure transport failure is retried (default 2).
+    /// Changes how often a request is sent again if it did not get through. The default is 2.
+    /// For other errors, use a [`RetryProvider`](crate::provider::retry::RetryProvider).
     #[must_use]
     pub fn with_transport_retries(mut self, retries: u32) -> Self {
         self.transport_retries = retries;
         self
     }
 
-    /// The endpoint base URL this adapter is bound to (normalized, no trailing slash).
+    /// Returns the address without a slash at the end.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -320,25 +303,16 @@ pub(crate) fn normalize_tool_calls(value: &Value) -> Option<String> {
     super::calls_to_action(parsed)
 }
 
-/// The finish-function spec for native tool-calling: pair it with
-/// [`ToolRegistry::native_specs`](crate::tool::ToolRegistry::native_specs) so the model
-/// can end the session through the same function interface. `contract` should describe
-/// the finish fields (a [`FinishSpec::contract`](crate::protocol::FinishSpec::contract)).
+/// Returns the function with which a model concludes in function calling. `contract` describes
+/// the fields of the result.
+///
+/// [`native_toolset`](crate::agentic_runner::native_toolset) adds it for you.
 pub fn conclude_function_spec(contract: &str) -> Value {
     conclude_function_spec_with_schema(contract, None)
 }
 
-/// [`conclude_function_spec`], with the finish object's JSON Schema when the
-/// [`FinishSpec`](crate::protocol::FinishSpec) supplies one.
-///
-/// `None` gives the unconstrained object above: the contract reaches the model as prose in
-/// the description, and a reply that ignores it is caught by
-/// [`FinishSpec::validate`](crate::protocol::FinishSpec::validate) at the cost of a repair
-/// round. `Some(schema)` puts the constraint on the request, where a vendor that enforces it
-/// cannot produce that reply in the first place.
-///
-/// The contract text stays in the description either way. A schema says which shapes are
-/// legal; it does not say what the fields MEAN, and the model needs both.
+/// Does the same with a JSON Schema of the result. A provider that enforces the schema cannot
+/// return anything else.
 #[must_use]
 pub fn conclude_function_spec_with_schema(contract: &str, schema: Option<Value>) -> Value {
     json!({

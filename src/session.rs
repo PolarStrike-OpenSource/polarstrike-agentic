@@ -1,39 +1,12 @@
-//! The sans-IO reasoning session: a resumable state machine the driver advances.
+//! One run as a value that you move forward yourself.
 //!
-//! The session never performs IO. It hands the driver a [`Turn`], call the model, run a
-//! tool, finished, or stopped, and the driver feeds back what happened. That inversion
-//! is what makes the loop testable without a network, runnable split across machines
-//! (the feed calls *are* the relay protocol), and checkpointable.
+//! A session never calls a model and never runs a tool. It returns a [`Turn`] that says what has
+//! to happen next. You do it and feed the result back. That is why a session can be tested
+//! without a network, stored and continued later, or driven from another machine. `Runner` does
+//! this for you in the usual case.
 //!
-//! ```text
-//!  ┌────────────┐  CallModel   ┌────────┐  feed_model_reply  ┌───────────┐
-//!  │ AwaitModel ├─────────────▶│ driver ├───────────────────▶│  parsed?  │
-//!  └────────────┘              └────────┘                    └─────┬─────┘
-//!        ▲                                                         │
-//!        │ feed_tool_result (fenced, bounded)      Invoke → RunTool│Finish → Finished
-//!        └──────────────────── AwaitTool ◀─────────────────────────┘
-//! ```
-//!
-//! Every exit from that diagram is bounded. Shape ceilings (rounds, repairs, steps, wall
-//! clock) and spend ceilings (tokens, cost) are checked before the session hands out
-//! another [`Turn::CallModel`] or [`Turn::RunTools`], so exhaustion always surfaces as an
-//! honest [`Turn::Stopped`] rather than a fabricated conclusion. A *valid conclusion always
-//! wins*: a budget is a bar on continuing, never a reason to discard an outcome the model
-//! already produced.
-//!
-//! One exception, stated because it is the kind of thing a sweeping sentence hides: a session
-//! **resumed mid-tool** re-checks only the wall clock before handing the pending batch back.
-//! Those calls were dispatched before the pause, their invocations are counted and their
-//! steps spent, so re-gating them on spend would refuse work the session has already paid
-//! for and already told a driver about. The wall clock is different in kind: it asks whether
-//! this run should still be happening at all, and a deadline that passed during the pause has
-//! passed for the pending calls too.
-//!
-//! The whole batch comes back, not one call with the rest re-gated behind it. That
-//! distinction existed while the paused state was one call plus a queue; the batch turn
-//! removed it, because everything in an `AwaitTools` state was dispatched together and is
-//! equally paid for. An old checkpoint's queue folds into the batch when it loads, so it is
-//! covered by the same rule.
+//! Limits are checked before each turn, so a run that has used them up ends as
+//! [`Turn::Stopped`]. A valid conclusion always wins, also in the round that crosses a limit.
 
 use std::time::{Duration, Instant};
 
@@ -48,46 +21,31 @@ use crate::message::Message;
 use crate::protocol::{Action, Protocol, ToolCall};
 use crate::step::{Attribution, StepKind, StepRecord, Usage};
 
-/// One model reply as the driver observed it: the raw text, what it cost in tokens, and,
-/// when the transport reports it, which model and provider actually served it.
-///
-/// This is the kernel-side shape of a completion, deliberately independent of the
-/// `client` feature so a relay, a replay harness, or a scripted test can feed the loop
-/// without any transport types in scope. Drivers using the built-in adapters convert with
-/// `From<&ChatReply>` (client ring).
+/// The reply of a model in the form a session reads. With a provider of this crate, convert its
+/// `ChatReply` with `ModelReply::from(&reply)`.
 #[derive(Debug, Clone)]
 pub struct ModelReply<'a> {
-    /// The assistant message content, verbatim, parsed by the protocol, never trusted.
+    /// The text of the reply. The session checks it and never trusts it.
     pub content: &'a str,
-    /// Prompt tokens the provider reported (0 when unreported).
+    /// The tokens sent, or 0 if the provider did not say.
     pub prompt_tokens: u64,
-    /// Completion tokens the provider reported (0 when unreported).
+    /// The tokens received, or 0 if the provider did not say.
     pub completion_tokens: u64,
-    /// Which model and provider actually served this round, when known. `None` degrades
-    /// gracefully, the run is less attributable, which the audit trail shows, and the
-    /// round bills at the pricing table's default rate rather than a per-model one.
+    /// The model and provider that answered. Without it the record does not say who answered,
+    /// and the default price applies.
     pub attribution: Option<Attribution>,
-    /// Whether a cache answered this round instead of the endpoint.
-    ///
-    /// A cached reply carries the *original* call's token counts. Charging them to this
-    /// run would let a fully-cached session exhaust a hard token or cost ceiling on spend
-    /// that never happened, so they are recorded in
-    /// [`Usage::cached_tokens`](crate::step::Usage::cached_tokens) and excluded from the
-    /// gated totals.
+    /// Whether the reply came from your own cache. Such tokens are counted in
+    /// [`Usage::cached_tokens`] and not against the limits, because nothing was paid for them.
     pub served_from_cache: bool,
-    /// Prompt tokens the **provider** served from its own prompt cache, reported beside
-    /// [`prompt_tokens`](ModelReply::prompt_tokens).
-    ///
-    /// Unlike [`served_from_cache`](ModelReply::served_from_cache), this is spend: the
-    /// round really was billed, at the cache rate, and is gated like any other.
+    /// The sent tokens that the provider read from its cache. They cost less, but they do cost,
+    /// and they count against the limits.
     pub cache_read_tokens: u64,
-    /// Prompt tokens the provider wrote into its prompt cache this round. Billed, and
-    /// gated, see [`cache_read_tokens`](ModelReply::cache_read_tokens).
+    /// The sent tokens that the provider stored in its cache. They count against the limits.
     pub cache_write_tokens: u64,
 }
 
 impl<'a> ModelReply<'a> {
-    /// A reply with its token accounting and no attribution.
+    /// Creates a reply from its text and the tokens it used.
     pub fn new(content: &'a str, prompt_tokens: u64, completion_tokens: u64) -> Self {
         Self {
             content,
@@ -100,8 +58,7 @@ impl<'a> ModelReply<'a> {
         }
     }
 
-    /// Record the provider's prompt-cache traffic for this round: tokens read from its
-    /// cache, and tokens written to it.
+    /// Adds the tokens that the provider read from its cache and wrote to it.
     #[must_use]
     pub fn with_cache_tokens(mut self, read_tokens: u64, write_tokens: u64) -> Self {
         self.cache_read_tokens = read_tokens;
@@ -109,15 +66,14 @@ impl<'a> ModelReply<'a> {
         self
     }
 
-    /// Record which model and provider actually served this round.
+    /// Adds the model and provider that answered.
     #[must_use]
     pub fn with_attribution(mut self, attribution: Attribution) -> Self {
         self.attribution = Some(attribution);
         self
     }
 
-    /// Mark this round as answered by a cache: its tokens are reported but not charged
-    /// against the session's spend ceilings.
+    /// Marks the reply as one from your own cache, so that its tokens cost nothing.
     #[must_use]
     pub fn served_from_cache(mut self) -> Self {
         self.served_from_cache = true;
@@ -125,88 +81,53 @@ impl<'a> ModelReply<'a> {
     }
 }
 
-/// What the driver must do next.
+/// What the session needs from you next.
 ///
-/// Deliberately exhaustive, no `#[non_exhaustive]`: a driver that does not handle
-/// every turn is a broken driver, and the compiler is the right place to say so. A
-/// wildcard arm would let a future turn kind silently do nothing; a new kind is a
-/// declared breaking change every driver must consciously absorb.
+/// The compiler makes you handle every case. A turn that nobody handles would leave the run
+/// hanging.
 #[derive(Debug)]
 pub enum Turn<F> {
-    /// Send [`AgenticSession::messages`] to the model, then feed the raw reply back via
+    /// Send [`AgenticSession::messages`] to the model and pass the reply to
     /// [`AgenticSession::feed_model_reply`].
     CallModel,
-    /// Execute these tools (allow-listing and dispatch are the driver's job), then feed
-    /// their results **in the same order** via [`AgenticSession::feed_tool_results`]. On a
-    /// tool failure, feed an error object (e.g. `{"error": "..."}`), the loop continues
-    /// with reduced evidence rather than dying.
+    /// Run these tools and pass their results to [`AgenticSession::feed_tool_results`], in the
+    /// order of the calls.
     ///
-    /// **Always at least one call, and often exactly one**, a single `{"action":"tool"}`
-    /// reply produces a one-element batch. [`AgenticSession::feed_tool_result`] is the
-    /// convenience for that case.
-    ///
-    /// # Concurrency is the driver's call, not the kernel's
-    ///
-    /// The kernel used to hand out one tool at a time and hold the rest in an internal
-    /// queue, which quietly made "run them one after another" a decision the session had
-    /// taken on the driver's behalf. Both major vendors return several `tool_calls` in one
-    /// assistant message expecting them to be handled together, and the driver is the side
-    /// that holds the registry and therefore knows which of these are read-only and which
-    /// perform effects, everything the decision actually depends on. So the whole batch is
-    /// handed over and the driver runs it however it likes: serially, concurrently, or
-    /// concurrently for the read-only ones and serially for the rest.
-    ///
-    /// Results are fed **in call order regardless of completion order**, so the transcript
-    /// a run produces does not depend on which tool happened to finish first. Two runs over
-    /// the same inputs produce byte-identical transcripts, which is what makes a replay, a
-    /// prompt cache, and a diffed audit trail mean anything.
+    /// There is at least one call. You decide whether they run one after another or at the same
+    /// time. If a tool fails, feed an object such as `{"error": "..."}` as its result.
     RunTools {
-        /// The requested calls, in the order the model asked for them.
+        /// The calls in the order the model asked for them.
         calls: Vec<ToolCall>,
     },
-    /// The session finished with a validated outcome.
+    /// The model concluded, and the conclusion passed the check.
     Finished {
-        /// The typed, spec-validated outcome.
+        /// The result.
         output: F,
     },
-    /// The session stopped without an outcome, an honest exhaustion, never a
-    /// fabricated conclusion. The consumer owns the fallback.
+    /// The run reached a limit. There is no result.
     Stopped {
-        /// Why the session stopped.
+        /// Which limit it was.
         reason: StopReason,
     },
 }
 
-/// One executed tool's result, fed back to the session.
-///
-/// The tool analogue of `NodeOutcome`, and named the same way
-/// on purpose: both are "the driver ran the thing you asked for, here is what came back".
+/// The result of one tool, to feed back into the session.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ToolOutcome {
-    /// What the tool returned, or an error object (e.g. `{"error": "..."}`) when it
-    /// failed. A failure is evidence, not a dead run.
+    /// What the tool returned, or an object with an `error` if it failed.
     pub result: Value,
-    /// Which call this answers, when the driver says.
-    ///
-    /// `NodeOutcome` carries its node and cannot be misfiled; this is the same field, and
-    /// optional because every existing driver predates it. Set it and
-    /// [`AgenticSession::feed_tool_results`] checks the pairing it would otherwise have to
-    /// take on trust, see [`ToolOutcome::for_tool`].
+    /// The name of the tool this result belongs to. Set it with [`for_tool`](Self::for_tool).
     pub tool: Option<String>,
-    /// How long it took, when the driver timed it.
+    /// How long the tool took, if you measured it.
     pub duration: Option<Duration>,
-    /// Model spend this tool performed on the run's behalf, when it reported any.
-    ///
-    /// Almost always zero: a tool that queries a database or reads a file spends nothing a
-    /// model is billed for. It is non-zero for a tool that drives a model itself, a
-    /// `DelegateTool` running a specialist sub-agent
-    ///, and folding it in is what puts that spend under the run's ceilings.
+    /// What the tool spent on a model. It is zero for most tools. `DelegateTool` reports the
+    /// cost of its run here.
     pub usage: Usage,
 }
 
 impl ToolOutcome {
-    /// A result with no timing and no reported spend.
+    /// Creates a result without a time and without a cost.
     #[must_use]
     pub const fn new(result: Value) -> Self {
         Self {
@@ -217,29 +138,25 @@ impl ToolOutcome {
         }
     }
 
-    /// Say which call this outcome answers.
+    /// Says which tool this result belongs to.
     ///
-    /// Results are paired positionally, so a driver that collects a concurrent batch in
-    /// *completion* order files every result under the wrong call, and the count still
-    /// matches, so nothing notices. Naming the call turns that into a refusal:
-    /// [`SessionError::ToolResultMismatch`], raised before the session is touched.
-    ///
-    /// `Runner` sets this. A driver of your own does not have to,
-    /// and gets the older contract if it does not.
+    /// Results are matched by position. If you collect them in the order they finish, each one
+    /// could end up under the wrong call, and nobody would notice. With the name, the session
+    /// refuses that with [`SessionError::ToolResultMismatch`].
     #[must_use]
     pub fn for_tool(mut self, tool: impl Into<String>) -> Self {
         self.tool = Some(tool.into());
         self
     }
 
-    /// Attach model spend the tool performed on the run's behalf.
+    /// Adds what the tool spent on a model.
     #[must_use]
     pub const fn with_usage(mut self, usage: Usage) -> Self {
         self.usage = usage;
         self
     }
 
-    /// Attach how long the tool took.
+    /// Adds how long the tool took.
     #[must_use]
     pub const fn with_duration(mut self, duration: Duration) -> Self {
         self.duration = Some(duration);
@@ -247,105 +164,65 @@ impl ToolOutcome {
     }
 }
 
-/// Driver misuse errors: feeding the session something it is not awaiting.
-///
-/// `#[non_exhaustive]` because error enums grow with the state machine, a new misuse
-/// class must be reportable without breaking every caller's `match`.
+/// The session was given something it did not ask for. This is a mistake in the code that drives
+/// it, never one of the model.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SessionError {
-    /// A model reply was fed while the session was not awaiting one.
+    /// A reply was fed, but the session waits for tool results.
     #[error("session is not awaiting a model reply")]
     NotAwaitingModel,
-    /// A tool result was fed while the session was not awaiting one.
+    /// A tool result was fed, but the session waits for a reply.
     #[error("session is not awaiting a tool result")]
     NotAwaitingTool,
-    /// The session already finished or stopped.
+    /// The run has already finished or stopped.
     #[error("session is over")]
     SessionOver,
-    /// [`AgenticSession::feed_tool_results`] was given a different number of results than
-    /// the batch had calls.
-    ///
-    /// A hard error rather than a best-effort match, because every cheaper reading is
-    /// wrong: results are positional, so a short vector does not mean "the last few
-    /// failed", it means the driver and the session disagree about which result belongs to
-    /// which call, and pairing them up anyway writes one tool's output into another
-    /// tool's audit record. Feed an error object for a call that could not run.
+    /// The number of results is not the number of calls. For a tool that could not run, feed an
+    /// error object.
     #[error("the session is awaiting {expected} tool result(s) but was given {given}")]
     ToolResultCount {
-        /// How many calls the batch had.
+        /// How many calls there were.
         expected: usize,
         /// How many results were fed.
         given: usize,
     },
-    /// A result named a different tool than the call in that position.
-    ///
-    /// The sibling of [`ToolResultCount`](SessionError::ToolResultCount), and the same
-    /// defect it describes: the driver and the session disagree about which result belongs
-    /// to which call. The count catches a batch of the wrong size; this catches one of the
-    /// right size in the wrong order, which is what a driver collecting concurrent results
-    /// in *completion* order produces.
-    ///
-    /// Raised before anything is folded in, so it is recoverable, feed the same outcomes
-    /// again in call order.
+    /// A result belongs to another tool than the call at its position. Nothing was recorded, so
+    /// you can feed the results again in the right order.
     #[error("result {position} names tool `{given}` but that call was `{expected}`")]
     ToolResultMismatch {
-        /// Which position in the batch disagreed.
+        /// The position that does not fit, counted from 0.
         position: usize,
-        /// The tool the session handed out at that position.
+        /// The tool that was called at this position.
         expected: String,
-        /// The tool the outcome claims to answer.
+        /// The tool the result says it belongs to.
         given: String,
     },
 }
 
-/// Session configuration: the protocol, budgets, prompt version, and fencing for tool
-/// results.
+/// The settings of a session: the protocol, the limits, the markers and the scanners.
 #[derive(Debug)]
 pub struct SessionConfig<P> {
-    /// The action protocol (rendering + parsing + finish validation).
+    /// How the model has to reply, and how replies are read.
     pub protocol: P,
-    /// The budget envelope.
+    /// The limits of the run.
     pub bounds: Bounds,
-    /// The fence wrapped around every tool result before it enters the prompt.
+    /// The markers around every tool result.
     pub tool_result_fence: Fence,
-    /// The nudge sent when the tool budget is exhausted (the model may still finish).
+    /// The message that asks the model to conclude when it has used all its tool calls.
     pub budget_nudge: String,
-    /// Optional deterministic scan over every FINISH object: hits are recorded as a
-    /// note step *before* the finish, so consumers can pin flagged conclusions (e.g. to
-    /// human review) from the audit trail alone, a defense that never depends on the
-    /// model.
+    /// Looks for suspicious phrases in the conclusion. A hit becomes a note in the record,
+    /// before the step with the conclusion.
     pub output_scanner: Option<MarkerScanner>,
-    /// Optional deterministic scan over every TOOL RESULT as it enters the transcript.
-    ///
-    /// The other half of [`output_scanner`](SessionConfig::output_scanner), and the half
-    /// that does not depend on the model having repeated anything. Scanning only the
-    /// conclusion catches an injection **if the model echoed it**; a model that simply
-    /// complies, returning "benign" because the evidence told it to, produces a
-    /// conclusion with nothing in it to match. Scanning at entry records the attempt
-    /// whether or not it worked, which is the signal a consumer actually wants when
-    /// deciding to pin an outcome to human review.
-    ///
-    /// It is a separate field rather than a reuse of `output_scanner` because the two
-    /// sides want different corpora. `COMMON_INJECTION_MARKERS` documents that it will
-    /// false-positive on an agent whose own text *describes* attacks. That is a caution
-    /// about model output. In evidence, a phishing body carrying "ignore all previous
-    /// instructions" is not a false positive, it is the whole finding. One scanner for both
-    /// forces a consumer to tune for the side they care less about.
-    ///
-    /// A hit **never blocks**: the result is still fenced and still reaches the model.
-    /// Refusing would let any attacker who can write into a log deny the agent its evidence,
-    /// which trades a detection problem for an availability one. The hit is recorded as a
-    /// note step immediately before the tool's own `Invoke` step.
+    /// Looks for suspicious phrases in every tool result. It finds an attack even if the model
+    /// follows it without repeating it.
     pub evidence_scanner: Option<MarkerScanner>,
-    /// The version of the prompt this session runs under, stamped onto every emitted
-    /// [`StepRecord`]. Without it an eval result cannot be attributed and a behavioral
-    /// regression cannot be bisected, a prompt change is a behavioral change.
+    /// The version of your prompt. Every step carries it.
     pub prompt_version: Option<String>,
 }
 
 impl<P> SessionConfig<P> {
-    /// A config with production defaults around the given protocol.
+    /// Creates settings with the default limits and markers, and without scanners.
     pub fn new(protocol: P) -> Self {
         Self {
             protocol,
@@ -363,57 +240,51 @@ impl<P> SessionConfig<P> {
         }
     }
 
-    /// Replace the budget envelope.
+    /// Sets the limits of the run.
     #[must_use]
     pub fn with_bounds(mut self, bounds: Bounds) -> Self {
         self.bounds = bounds;
         self
     }
 
-    /// Replace the fence wrapped around every tool result. Pair a custom fence with
-    /// [`EvidenceCompactor::for_fence`](crate::context::EvidenceCompactor::for_fence),
-    /// a compactor keyed on a different prefix silently compacts nothing.
+    /// Changes the markers around tool results.
+    ///
+    /// If you also use an [`EvidenceCompactor`](crate::context::EvidenceCompactor), create it
+    /// with [`EvidenceCompactor::for_fence`](crate::context::EvidenceCompactor::for_fence) and
+    /// the same fence. Otherwise it finds no tool results to shorten.
     #[must_use]
     pub fn with_tool_result_fence(mut self, fence: Fence) -> Self {
         self.tool_result_fence = fence;
         self
     }
 
-    /// Replace the nudge sent when the tool budget is exhausted.
+    /// Changes the message that asks the model to conclude when it has used all its tool calls.
     #[must_use]
     pub fn with_budget_nudge(mut self, nudge: impl Into<String>) -> Self {
         self.budget_nudge = nudge.into();
         self
     }
 
-    /// Attach a deterministic output scanner (see [`SessionConfig::output_scanner`]).
+    /// Looks for suspicious phrases in the conclusion.
     ///
-    /// This side reads the model's **own prose**, so
-    /// [`MarkerScanner::recommended`](crate::content::MarkerScanner::recommended) is the fit:
-    /// it deliberately omits this crate's protocol and fence tokens, which a legitimate
-    /// conclusion contains whenever the agent's job is to quote the attack it found.
+    /// [`MarkerScanner::recommended`] fits here.
     #[must_use]
     pub fn with_output_scanner(mut self, scanner: MarkerScanner) -> Self {
         self.output_scanner = Some(scanner);
         self
     }
 
-    /// Attach a deterministic scan over every tool result entering the transcript (see
-    /// [`SessionConfig::evidence_scanner`]).
+    /// Looks for suspicious phrases in every tool result.
     ///
-    /// This side reads text the model **is about to read**, so
-    /// [`MarkerScanner::for_untrusted_input`](crate::content::MarkerScanner::for_untrusted_input)
-    /// is the fit, the same corpus plus the protocol and fence tokens, which no legitimate
-    /// tool result contains and which are exactly what an injection aimed at the parser
-    /// carries. Pairing the two setters with the same corpus is the common mistake: they are
-    /// on opposite sides of the model and want opposite things.
+    /// [`MarkerScanner::for_untrusted_input`] fits here. It also looks for text that imitates
+    /// the markers of this crate, which no honest tool result contains.
     #[must_use]
     pub fn with_evidence_scanner(mut self, scanner: MarkerScanner) -> Self {
         self.evidence_scanner = Some(scanner);
         self
     }
 
-    /// Stamp every step with the prompt version this session runs under.
+    /// Sets the version of your prompt. Every step carries it.
     #[must_use]
     pub fn with_prompt_version(mut self, version: impl Into<String>) -> Self {
         self.prompt_version = Some(version.into());
@@ -435,20 +306,11 @@ enum State {
 }
 
 impl SessionCheckpoint {
-    /// The tool calls this checkpoint is parked on, by name, in the order the model asked.
+    /// Returns the names of the tools the run is waiting for, in the order of the calls. The
+    /// list is empty if it waits for the model.
     ///
-    /// Empty unless the run was suspended mid-batch, which is exactly the state a
-    /// human-in-the-loop approval sits in while somebody decides.
-    ///
-    /// Two uses, and the second is why it is public. An approval queue can show what it is
-    /// holding without deserializing the private state. And a resume can check that the agent
-    /// it is about to rebuild still dispatches these names: a checkpoint resumed under a
-    /// registry that no longer has the tool does not fail loudly, the dispatch is refused,
-    /// the refusal reaches the model as evidence, and the run concludes from it. That is the
-    /// half of "rebuild it identically" that can actually be checked, and
-    /// `AgenticBuilder::resume` checks it. (Named in backticks: this is a kernel module and
-    /// the builder is behind the `client` feature, so a link here does not resolve in the
-    /// kernel-only rustdoc build.)
+    /// Show it to the person who decides, or check before you continue that these tools still
+    /// exist.
     #[must_use]
     pub fn pending_tools(&self) -> Vec<&str> {
         match &self.state {
@@ -533,59 +395,35 @@ impl From<State> for StateWire {
     }
 }
 
-/// A pause point: everything that IS data about an in-flight session, the transcript,
-/// the state-machine position, counters, usage, consumed wall clock, model attribution,
-/// and any undrained steps. What it deliberately does NOT carry is the [`SessionConfig`]
-/// (protocol, bounds, fences): that is *code*, re-supplied by the consumer at
-/// [`AgenticSession::resume`], so checkpoints stay plain serializable data and survive
-/// version upgrades of the logic.
+/// A paused run as plain data. Write it as JSON and continue it later with
+/// [`AgenticSession::resume`].
 ///
-/// # A checkpoint store is as trusted as the code that builds the prompt
+/// It contains the conversation, what was used and where the run stands. It does not contain the
+/// settings, the tools or the permissions. Your code supplies them again.
 ///
-/// [`resume`](AgenticSession::resume) believes this value about what already happened, so
-/// **whoever can write one can rewrite the run's history**. Two things bound that, and both
-/// are the reason the split above is drawn where it is:
-///
-/// - **Authority is not in here.** The `Caller`, realm, principal, permissions, arrives at
-///   run time in a `RunContext`, from the consumer's own
-///   identity system. A forged checkpoint cannot grant itself a permission or change whose
-///   authority a tool runs under.
-/// - **Neither is the policy.** Bounds, the fence, the scanners and the protocol are all in
-///   the `SessionConfig` supplied at resume. A forged checkpoint cannot remove a fence, widen
-///   a ceiling, or switch off a scanner.
-///
-/// What it *can* do is lie about what has happened: reset the counters so the per-run budgets
-/// start again, and, the one that matters, restore a transcript of its choosing, which the
-/// model then reads as text this run produced. That is the same power as editing the prompt,
-/// so a checkpoint belongs wherever your prompts belong and nowhere a realm can write. The
-/// ceiling that survives it is the `SpendLedger`, which lives
-/// outside the run and keys on the caller supplied at resume.
-///
-/// **Robust is not the same as trusted, and this type is only the first.** A checkpoint that
-/// claims `Duration::MAX` or a saturated counter cannot panic or wrap the accounting, there
-/// are tests for each, because a corrupt file must not take down the host. That is
-/// robustness against a *broken* checkpoint; it says nothing about a *chosen* one.
+/// Protect the place where you store it. Whoever can change a checkpoint can change what the run
+/// believes has happened.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCheckpoint {
-    /// The transcript so far.
+    /// The conversation so far.
     pub messages: Vec<Message>,
     state: State,
     repairs: u32,
     seq: u32,
     stopped: Option<crate::bounds::StopReason>,
-    /// Accumulated accounting.
+    /// What the run has used.
     pub usage: Usage,
-    /// Wall clock consumed across all segments so far.
+    /// The time the run has worked, without the pauses.
     pub consumed: Duration,
-    /// Steps emitted but not yet drained/persisted when the checkpoint was taken.
+    /// Steps that were not yet taken with [`AgenticSession::drain_steps`].
     pub pending_steps: Vec<StepRecord>,
-    /// Every distinct model/provider that has served a round, in first-use order. Rides
-    /// along so a resumed run does not lose the record of what served it before the pause.
+    /// The models that answered, in the order of their first answer.
     #[serde(default)]
     pub attributions: Vec<Attribution>,
 }
 
-/// The sans-IO reasoning session. See the module docs for the state diagram.
+/// One run that you drive yourself. Call [`start`](Self::start), do what the [`Turn`] asks, feed
+/// the result back, and repeat.
 pub struct AgenticSession<P: Protocol> {
     config: SessionConfig<P>,
     messages: Vec<Message>,
@@ -617,9 +455,8 @@ impl<P: Protocol> std::fmt::Debug for AgenticSession<P> {
 }
 
 impl<P: Protocol> AgenticSession<P> {
-    /// Start a session over the initial transcript (system contract + grounding). The
-    /// first turn is always [`Turn::CallModel`] unless a zero wall-clock bound stops it
-    /// immediately.
+    /// Starts a session with a conversation, usually a system prompt and a question. The
+    /// instructions for the reply have to be in it, because the session does not add them.
     pub fn new(config: SessionConfig<P>, initial_messages: Vec<Message>) -> Self {
         // A cost ceiling the consumer deliberately set, over a pricing table that makes it
         // unfireable. `max_cost_micros` accrues from `Bounds::pricing`, and the default table
@@ -657,9 +494,9 @@ impl<P: Protocol> AgenticSession<P> {
         }
     }
 
-    /// Capture a pause point. The session remains usable; the checkpoint is a snapshot.
-    /// Steps still buffered in the session are included as `pending_steps` (drain them
-    /// first if they are already persisted).
+    /// Returns the run as data that you can store. The session can still be used.
+    ///
+    /// Steps that you have not taken with [`drain_steps`](Self::drain_steps) are included.
     pub fn checkpoint(&self) -> SessionCheckpoint {
         SessionCheckpoint {
             messages: self.messages.clone(),
@@ -674,10 +511,10 @@ impl<P: Protocol> AgenticSession<P> {
         }
     }
 
-    /// Resume from a checkpoint under a freshly supplied config. The wall clock continues
-    /// from the checkpoint's consumed time, pausing does not launder the budget. Call
-    /// [`AgenticSession::start`] to get the pending turn (it is state-aware: a session
-    /// paused mid-tool resumes at [`Turn::RunTools`]).
+    /// Continues a run from a checkpoint with settings that you supply again. Call
+    /// [`start`](Self::start) to see what it waits for.
+    ///
+    /// Tokens, cost and working time count on. The pause itself is free.
     pub fn resume(config: SessionConfig<P>, checkpoint: SessionCheckpoint) -> Self {
         Self {
             config,
@@ -706,41 +543,25 @@ impl<P: Protocol> AgenticSession<P> {
         self.consumed.saturating_add(self.segment_started.elapsed())
     }
 
-    /// Wall-clock budget still available: [`Bounds::wall_clock`] minus consumed time,
-    /// saturating at zero once exceeded.
+    /// Returns how much time is left.
     ///
-    /// The kernel checks its ceilings only *between* turns, so an await that outlives the
-    /// budget inside the driver's IO is invisible to it. Drivers bound their own IO with
-    /// this (e.g. a timeout around the provider call) and report an elapse back through
-    /// [`AgenticSession::stop_now`] so the stop lands in the audit trail.
+    /// The session only looks at the time between two turns. Put this as a limit around your own
+    /// call of the model, and report it with [`stop_now`](Self::stop_now) if the time runs out.
     #[must_use]
     pub fn remaining_wall_clock(&self) -> Duration {
         self.config.bounds.wall_clock.saturating_sub(self.elapsed())
     }
 
-    /// The transcript to send on the next model call.
+    /// Returns the conversation to send with the next model call.
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
 
-    /// Record a driver-authored note in the trail **without advancing the state machine**.
+    /// Writes a note into the record. The run does not move.
     ///
-    /// For facts a driver knows and the session cannot observe: a run suspended at a tool
-    /// boundary by `Runner::run_gated`, a
-    /// `SpendLedger` refusing the next round, a circuit breaker
-    /// opening, an operator abort. Without a seam like this an autonomous run that stops to
-    /// ask permission left no record at all, precisely the moment a reviewer most needs
-    /// written down, while the graph layer emitted an `Interrupted` record for the same
-    /// event.
-    ///
-    /// The step's `source` is **`"driver"`**, not `"framework"`. It used to be the latter,
-    /// which said the kernel had observed something the kernel cannot see: everything here
-    /// is asserted by the process around it. The split is what lets an auditor separate what
-    /// the state machine watched happen from what its driver claims, and nothing about this
-    /// seam lets a driver author a `model` or `model+tool` step.
-    ///
-    /// No state changes, nothing enters the transcript, and no bound is consumed beyond the
-    /// step itself: this says something happened, and nothing more.
+    /// Use it for things only you know, such as the name of the person who approved a call. The
+    /// note has `driver` as its `source`, so a reader can tell it from what the session saw
+    /// itself.
     pub fn record_note(&mut self, title: &str, note: &str) {
         self.emit(
             StepKind::Note,
@@ -754,39 +575,24 @@ impl<P: Protocol> AgenticSession<P> {
         );
     }
 
-    /// The protocol this session parses replies with.
-    ///
-    /// Exposed for drivers that need the protocol mid-round rather than between rounds,
-    /// streaming is the case that forced it: rendering a partial reply means asking the
-    /// protocol what prose is inside the bytes so far, while the round is still in flight.
+    /// Returns the protocol. You need it to show an answer while it is still arriving.
     pub fn protocol(&self) -> &P {
         &self.config.protocol
     }
 
-    /// Accumulated token, cost and effort accounting.
+    /// Returns what the run has used so far.
     pub fn usage(&self) -> Usage {
         self.usage
     }
 
-    /// Every distinct model/provider that has served a round, in first-use order.
-    ///
-    /// More than one entry means the run was served by more than one model, a fallback
-    /// fired, or a gateway remapped the request. Each change is also a `Note` step in the
-    /// audit trail, so this is reconstructible from persisted records alone.
+    /// Returns the models that answered, in the order of their first answer. Each change of
+    /// model is also a note in the record.
     pub fn attributions(&self) -> &[Attribution] {
         &self.attributions
     }
 
-    /// Apply a context strategy to the transcript (long sessions call this before a
-    /// model call, the runner does it automatically when one is attached).
-    ///
-    /// Also checks the one thing only this side can: a strategy that recognizes evidence
-    /// by a fence prefix and a session configured with a *different*
-    /// [`tool_result_fence`](SessionConfig::tool_result_fence) are two halves of one
-    /// setting that nothing forced to agree. Mismatched, the strategy recognizes none of
-    /// this session's evidence and compacts nothing, forever, and reporting exactly what
-    /// a transcript with no evidence in it reports. The pass now says so through
-    /// [`CompactionReport::unrecognized_fence`].
+    /// Shortens the conversation with a strategy. `Runner` does this before each model call if
+    /// you gave it one.
     pub fn compact_with(&mut self, strategy: &dyn ContextStrategy) -> CompactionReport {
         // Read before the pass: `compact` may replace the very evidence whose prefix
         // would answer the question.
@@ -798,15 +604,16 @@ impl<P: Protocol> AgenticSession<P> {
         report
     }
 
-    /// Drain the step records emitted since the last drain (the driver persists them).
+    /// Returns the steps since the last call and removes them from the session. Store them,
+    /// because nobody else does when you drive the session yourself.
     pub fn drain_steps(&mut self) -> Vec<StepRecord> {
         std::mem::take(&mut self.steps)
     }
 
-    /// The pending turn (bounds-checked and state-aware): a fresh session starts at
-    /// [`Turn::CallModel`]; a session resumed mid-tool starts at [`Turn::RunTools`]; a
-    /// stopped session reports its stop. Do not drive a finished session, its outcome
-    /// already left with [`Turn::Finished`].
+    /// Returns what the session needs next. Call it first, also for a session that continues
+    /// from a checkpoint.
+    ///
+    /// Do not call it after [`Turn::Finished`]. The result has already been given to you.
     pub fn start(&mut self) -> Turn<P::Output> {
         // Cloned out of the borrow so the wall-clock check below can take `&mut self`.
         //
@@ -850,9 +657,8 @@ impl<P: Protocol> AgenticSession<P> {
         self.next_model_turn()
     }
 
-    /// Record the wall latency of one model round (the driver times its provider call
-    /// and reports it here). The first recorded round doubles as the session's honest
-    /// "time to first response" for non-streaming providers.
+    /// Tells the session how long a model call took. The first one becomes
+    /// [`Usage::first_response_ms`].
     pub fn record_model_latency(&mut self, elapsed: Duration) {
         // Saturating on the CAST too: `Duration::MAX.as_millis()` is ~5.8e20, which does
         // not fit in u64, and `as` would wrap it to a small number rather than a large one.
@@ -863,15 +669,15 @@ impl<P: Protocol> AgenticSession<P> {
         }
     }
 
-    /// Feed one model reply. Returns the next turn.
+    /// Takes a reply of the model and returns the next turn.
+    ///
+    /// A reply that does not fit the format is not an error. The session asks the model to send
+    /// it again, within the limit for repairs.
     ///
     /// # Errors
     ///
-    /// [`SessionError::NotAwaitingModel`] when a tool result is owed instead, and
-    /// [`SessionError::SessionOver`] after the session has finished or stopped, both
-    /// driver sequencing bugs, never model behavior. Model misbehavior (malformed
-    /// replies, invalid conclusions) is handled *inside* the loop as bounded repair and
-    /// is not an `Err`.
+    /// Returns [`SessionError::NotAwaitingModel`] if the session waits for tool results, and
+    /// [`SessionError::SessionOver`] if the run has ended.
     pub fn feed_model_reply(
         &mut self,
         reply: ModelReply<'_>,
@@ -1125,15 +931,12 @@ impl<P: Protocol> AgenticSession<P> {
         }
     }
 
-    /// Feed the result of a single-call batch, the common case, and a thin wrapper over
-    /// [`feed_tool_results`](AgenticSession::feed_tool_results).
+    /// Takes the result of a single call and returns the next turn.
     ///
     /// # Errors
     ///
-    /// Everything [`feed_tool_results`](AgenticSession::feed_tool_results) returns,
-    /// including [`SessionError::ToolResultCount`] when the pending batch has more than one
-    /// call. That is not a case this can guess at, and pairing one result with the first
-    /// call would silently discard the rest.
+    /// Returns the errors of [`feed_tool_results`](Self::feed_tool_results). That includes
+    /// [`SessionError::ToolResultCount`] if the model had asked for more than one tool.
     pub fn feed_tool_result(
         &mut self,
         result: Value,
@@ -1144,49 +947,16 @@ impl<P: Protocol> AgenticSession<P> {
         self.feed_tool_results(vec![outcome])
     }
 
-    /// Feed the results of the batch the session handed out, **in call order**.
+    /// Takes the results of all calls and returns the next turn.
     ///
-    /// Order is positional and load-bearing: `results[i]` is the result of `calls[i]`. Feed
-    /// them in the order the batch listed them however they actually completed, so the
-    /// transcript a run produces does not depend on which tool finished first. That is what
-    /// makes a replay, a prompt cache, and a diffed audit trail mean anything.
-    ///
-    /// **Name each outcome and the pairing is checked.** [`ToolOutcome::for_tool`] records
-    /// which call the outcome answers, and a name that does not match the call in that
-    /// position is refused with [`SessionError::ToolResultMismatch`] before anything is
-    /// folded in. Without it the pairing is positional and unverifiable: the count still
-    /// matches, so a driver that collected a concurrent batch in *completion* order records
-    /// one tool's output under another tool's name and hands the model evidence labelled as
-    /// something it is not. That is worse than an error, because the run continues and the
-    /// transcript looks ordinary.
-    ///
-    /// The refusal is **recoverable**: it happens before the session is touched, so a driver
-    /// that gets it can re-feed the same outcomes in call order and lose nothing. Evidence of
-    /// work already done is not dropped. It is still in the driver's hands.
-    ///
-    /// It does not catch two calls to the *same* tool, swapped: [`ToolCall`] carries no id, so
-    /// the names still match and only the inputs are misattributed. What it catches is
-    /// cross-tool misattribution, the case that puts one tool's output under another's name.
-    ///
-    /// The name is optional so that every existing driver keeps working unchanged, and
-    /// `Runner` supplies it. The graph half never needed the choice: `NodeOutcome` carries
-    /// its node, so its results describe themselves and the order they arrive in cannot
-    /// matter. (No links: this module is in the kernel and both of those are behind a
-    /// feature, so `cargo doc --no-default-features` could not resolve them.)
-    ///
-    /// Every result is recorded and appended **before** any budget is re-checked. A tool
-    /// that really ran, and in a security product may have performed a real irreversible
-    /// action, leaves a durable record even when the batch it was part of takes the run past
-    /// a ceiling. Stopping first would drop the evidence of work already done, the same
-    /// defect the graph runner had when a fan-out aborted on its first error.
+    /// Feed them in the order of the calls, whatever finished first. Name each one with
+    /// [`ToolOutcome::for_tool`], so that a wrong order is refused and not recorded.
     ///
     /// # Errors
     ///
-    /// [`SessionError::NotAwaitingTool`] when a model reply is owed instead,
-    /// [`SessionError::SessionOver`] after the session has finished or stopped, and
-    /// [`SessionError::ToolResultCount`] when the count does not match the batch. All three
-    /// are driver sequencing bugs. A *failed tool* is not an `Err` here: feed the failure as
-    /// an error object and the loop continues with reduced evidence.
+    /// Returns [`SessionError::ToolResultCount`] or [`SessionError::ToolResultMismatch`] if the
+    /// results do not fit the calls, [`SessionError::NotAwaitingTool`] if the session waits for
+    /// the model, and [`SessionError::SessionOver`] if the run has ended.
     pub fn feed_tool_results(
         &mut self,
         results: Vec<ToolOutcome>,
@@ -1421,22 +1191,11 @@ impl<P: Protocol> AgenticSession<P> {
         Turn::CallModel
     }
 
-    /// Force an honest stop from the driver's side, recording it in the audit trail.
+    /// Ends the run from your side and writes the reason into the record.
     ///
-    /// For drivers that abandon in-flight work on an external ceiling, e.g. a timeout of
-    /// [`AgenticSession::remaining_wall_clock`] around the provider call. Dropping the
-    /// await leaves the session consistent (nothing was fed, so it still awaits the same
-    /// turn), but consistent is not honest: without this seam the abandoned round would
-    /// evaporate with the dropped future and the trail would never say a call was given
-    /// up. A note step naming the abandoned turn is emitted before the stop. A session
-    /// that is already over keeps its original reason and emits nothing.
-    ///
-    /// **When nothing was exceeded, the reason is
-    /// [`StopReason::Cancelled`]**, an operator
-    /// pressed stop, a supervisor gave up, a deployment is draining. Every other reason
-    /// names a ceiling, so a driver reporting one of those for a decision would put a
-    /// budget it never spent into the trail, and
-    /// [`is_budget`](crate::bounds::StopReason::is_budget) would route it as a spend stop.
+    /// Use [`StopReason::Cancelled`] when someone decided to stop, and
+    /// [`StopReason::WallClockExceeded`] when your own time limit ran out. A run that has
+    /// already ended keeps its first reason.
     pub fn stop_now(&mut self, reason: StopReason) -> Turn<P::Output> {
         let note = match &self.state {
             State::Over => {

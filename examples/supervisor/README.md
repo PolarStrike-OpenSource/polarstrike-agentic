@@ -138,9 +138,8 @@ The preset returns a `Result`, and this is where the name-collision check above 
 - [`../reflection_graph/README.md`](../reflection_graph/README.md), the other preset in
   `src/graph/presets.rs`, and the same cycle-plus-conditional-edge machinery aimed at a
   maker/critic loop instead of delegation.
-- [`../../docs/workflows.md`](../../docs/workflows.md), the prose chapter: the four ideas
-  behind the runtime, fan-out and fan-in, and the note on declaring a `Caller` for any node
-  whose tools reach real systems.
+- [Delegate to a specialist](../../docs/tools/delegation.md) and
+  [Build a workflow](../../docs/workflows/build-a-workflow.md), the two ways to split work, in prose.
 
 ---
 

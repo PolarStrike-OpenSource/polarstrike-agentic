@@ -199,9 +199,8 @@ them would make the recording fail for the wrong reason.
 
 - `secrets_and_scanning`, the same `MarkerScanner`, run over a *paraphrased* injection that
   the fixed-string corpus misses on the way in, plus output-side scanning.
-- [`docs/use-cases.md`](../../docs/use-cases.md), "Free text to a typed record", which places
-  this beside the tool-loop alternative (`FinishSpec`, in `minimal_loop`) for when the model
-  needs to look something up before it can answer.
+- [Extract structured data](../../docs/data/extraction.md), this in prose. If the model has
+  to look something up before it can answer, use a typed conclusion as in `minimal_loop`.
 
 ---
 

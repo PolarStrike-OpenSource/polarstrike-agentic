@@ -194,8 +194,8 @@ carries no `items` array, so the citation loop in this example would print nothi
 
 - `rag_run`, the same `RetrievalTool`, deliberately unscoped, over a corpus every caller may
   read; the simpler shape to start from.
-- [`docs/use-cases.md`](../../docs/use-cases.md), the "Multi-realm RAG" section, which states
-  what you still own (the vector store) alongside what the crate enforces.
+- [Keep customers apart](../../docs/security/keep-customers-apart.md), every place where
+  data is read and the customer has to be set, and what you still own.
 
 ---
 

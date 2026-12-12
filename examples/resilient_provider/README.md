@@ -167,8 +167,9 @@ trail, the ledger is hand-rolled `AtomicU32` counters on the two endpoint struct
 
 - [`cost_governance`](../cost_governance), the same spend ceilings under the harder case, where
   a fallback moves the run onto a model priced far above the one the configuration named.
-- [`docs/providers.md`](../../docs/providers.md), "Composing wrappers", "Caching", and
-  "Attribution: what actually served the round".
+- [Survive outages](../../docs/models/resilience.md) and
+  [Save money with caching](../../docs/models/caching.md), the same wrappers in prose and the order to
+  combine them in.
 
 ---
 

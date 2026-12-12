@@ -1,8 +1,4 @@
-//! Request spacing: a minimum interval between chat calls, over any provider.
-//!
-//! The polite way to run against rate-limited or fragile endpoints (and the neighborly
-//! way to share a local model). Callers serialize on the spacing gate, call *starts*
-//! are spaced; concurrent callers queue in arrival order behind the async mutex.
+//! Keeps a pause between calls.
 
 use std::time::Duration;
 
@@ -12,9 +8,8 @@ use tokio::time::Instant;
 use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::Message;
 
-/// A minimum-interval spacing wrapper over any provider.
-///
-/// # Examples
+/// Makes sure that calls do not start too close together. Calls that come too early wait in
+/// line.
 ///
 /// ```
 /// use std::time::Duration;
@@ -22,7 +17,7 @@ use crate::message::Message;
 /// use polarstrike_agentic::provider::known;
 /// use polarstrike_agentic::provider::rate_limit::RateLimitedProvider;
 ///
-/// // At most one call every 250 ms through this provider, however many runs share it.
+/// // At most one call every 250 milliseconds, however many runs share this provider.
 /// let provider = RateLimitedProvider::new(known::ollama(), Duration::from_millis(250));
 /// ```
 pub struct RateLimitedProvider<P> {
@@ -40,7 +35,7 @@ impl<P> std::fmt::Debug for RateLimitedProvider<P> {
 }
 
 impl<P: Provider> RateLimitedProvider<P> {
-    /// Wrap `inner` so successive chat calls start at least `min_interval` apart.
+    /// Wraps a provider. Two calls start at least `min_interval` apart.
     pub fn new(inner: P, min_interval: Duration) -> Self {
         Self {
             inner,

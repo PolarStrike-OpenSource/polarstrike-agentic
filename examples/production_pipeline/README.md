@@ -209,8 +209,8 @@ which is the shape the `Update::Triaged { spend_micros }` accumulation is showin
   nodes, if the pipeline above is too much at once.
 * [`resilient_provider`](../resilient_provider/), the same retry → failover → spacing → cache
   stack in isolation, with the ordering argument spelled out.
-* [`docs/security-model.md`](../../docs/security-model.md), the layered defences this
-  pipeline composes, and the section on what the framework deliberately does not decide.
+* [Security model](../../docs/security/security-model.md), the defenses this pipeline
+  combines, and the list of what stays your decision.
 
 ---
 

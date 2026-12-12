@@ -1,100 +1,87 @@
-# polarstrike-agentic, Documentation
+<!-- description: What polarstrike-agentic is, when to reach for it, and where to start reading. -->
+<!-- tags: polarstrike-agentic, Overview -->
 
-A security-first agentic AI framework for Rust. This is the guide; the **canonical
-per-function reference is the rustdoc**, the crate builds under `#![deny(missing_docs)]`,
-so every public item carries documentation:
+# polarstrike-agentic
 
-```sh
-cargo doc --all-features --open
-```
+polarstrike-agentic is a Rust framework for software that lets a language model call tools and take actions. You decide what the model may do, how much it may spend and what counts as an answer. The framework holds the run to those decisions and records every step.
 
-## Chapters
+It is open source under MIT or Apache 2.0, works with hosted and local models, and needs no account or service of ours.
 
-| Chapter | What it covers |
-|---|---|
-| [Use cases & case studies](use-cases.md) | **Start here if you are deciding whether to adopt it**, when to reach for this crate and when a Python framework is the better answer, ten use cases each mapped to a runnable example, and three engineering case studies from this codebase |
-| [The mental model](mental-model.md) | **Start here if you know LangChain/LangGraph**, the nouns, the lifecycle (before → during → after), the trust boundary, and a Rosetta table |
-| [Architecture](architecture.md) | Design pillars, the sans-IO decision, crate layout, feature flags |
-| [Getting started](getting-started.md) | The minimal loop, end to end, offline |
-| [Sessions](sessions.md) | The state machine: turns, feeds, bounds and spend ceilings, honest stops, checkpoints, human-in-the-loop |
-| [Workflows](workflows.md) | The graph runtime: typed state, nodes, conditional edges, cycles, fan-out/fan-in, subgraphs, interrupts, streaming |
-| [The protocol](protocol.md) | Actions, `FinishSpec` validation, repair, reasoning-model tolerance, native tool-calling normalization |
-| [Tools](tools.md) | The four gates between a model and a side effect, the closed allow-list, the effect opt-in, carried authority, governed repeats, plus typed tools and delegation |
-| [Providers](providers.md) | The transport abstraction: attribution, credential containment, native wires (Anthropic, Gemini, Azure), the known-endpoint preset catalog, embeddings, fallback chains, caching, streaming |
-| [Records & eval](records-and-eval.md) | The audit trail (attribution, prompt version, accounting), audit-first recording, the eval harness and gates |
-| [Memory & context](memory-and-context.md) | Long-term memory, transcript budget management, trust-tiered prompt builders |
-| [Security model](security-model.md) | The threat model and every defense, in one place |
-| [vs LangChain](vs-langchain.md) | The capability matrix and the philosophical differences |
-| [Cookbook](cookbook.md) | Runnable recipes, one per common shape, pick by what you're building |
+**src/main.rs**
 
-## The 60-second tour
-
-The front door, a text-answering run with no trait to implement and no prompt to
-assemble by hand:
-
-```rust,ignore
+```rust
 use polarstrike_agentic::prelude::*;
 
-let caller = Caller::new("ask-1");       // whose authority the run carries
-let recorder = InMemoryRecorder::new();  // where its audit trail goes
+#[tokio::main]
+async fn main() {
+    // A local model served by Ollama. Any other provider fits the same line.
+    let provider = known::ollama();
 
-let outcome = AgenticBuilder::text(
-    &provider,
-    ChatParams::new("gpt-4o-mini"),
-    RunContext::new(&caller, &recorder), // required: neither half has a default
-)
-.instructions("You are a concise, accurate assistant.")
-.tool(my_tool)                           // optional: allow-listed, typed, read-only by default
-.ask("Why is the sky blue?")
-.await;                                  // → RunOutcome::{Finished | Stopped | Failed}
+    // Who the run acts for, and where its record goes. Both are required.
+    let caller = Caller::new("question-1");
+    let recorder = InMemoryRecorder::new();
+
+    let outcome = AgenticBuilder::text(
+        &provider,
+        ChatParams::new("llama3.2"),
+        RunContext::new(&caller, &recorder),
+    )
+    .instructions("You are a concise, accurate science tutor.")
+    .ask("Why is the sky blue?")
+    .await;
+
+    match outcome {
+        RunOutcome::Finished { output, .. } => println!("{output}"),
+        RunOutcome::Stopped { reason, .. } => println!("stopped: {reason}"),
+        RunOutcome::Failed { error, .. } => println!("failed: {error}"),
+    }
+}
 ```
 
-When you need a **typed, validated** conclusion (an enum verdict, a bounded score), define a
-`FinishSpec` and use `AgenticBuilder::new(&provider, params, spec, context)`. When you need to
-drive the state machine yourself, split execution, human-in-the-loop, checkpoint relay, drop
-to the `AgenticSession` + `Runner` API (see
-[Getting started](getting-started.md#under-the-hood-drive-the-session-yourself)).
+## What it gives you
 
-## Cookbook (every recipe below runs offline)
+| You need | What the framework does |
+| --- | --- |
+| A model that cannot do more than you allowed | Only tools you registered can run. Tools that change something need an explicit opt-in, and every call is checked against the permissions of the person or service the run acts for. |
+| Content you did not write to stay content | Tool results, documents and memories enter the prompt inside a marked boundary that the content itself cannot close. |
+| A limit on every run | Rounds, tool calls, time, tokens and cost all have a ceiling. A run that reaches one stops and says which. |
+| Answers you can use in code | You define what a valid conclusion is. A reply that does not match is repaired a limited number of times, then the run stops. It never invents a result. |
+| To know what happened | Every step is recorded as it happens, with the model that served it. If a step cannot be recorded, the run does not continue. |
+| Tests without a network | The reasoning loop performs no input or output of its own, so you can drive it with scripted replies in an ordinary unit test. |
 
-The composition first, everything working together, which is the shape a real deployment
-has and the one no single-concern example can show:
+## When to use something else
 
-```sh
-cargo run --features "mcp,tracing" --example production_pipeline
-```
+Choose a framework with a larger catalog of ready-made integrations if you need dozens of document loaders or hosted vector stores out of the box. Here `Retriever` and `MemoryStore` are traits you implement for the store you already run.
 
-An on-call remediation workflow: MCP tools, a failover transport stack, a priced budget, a
-human approval gate before the one effectful step, a checkpoint that survives a process
-restart, OpenTelemetry spans, and two audit trails. It ends by resuming the same checkpoint
-with the approval withheld, to show the gate is what stopped it.
+If a wrong answer is the worst that can happen and a person always sees it first, the limits here cost you more code than they save.
 
-Then the pieces, one concern each:
+## Where to start
 
-```sh
-cargo run --example hello_run         # the 5-line text run (no FinishSpec to write)
-cargo run --example minimal_loop      # a tool + a typed conclusion, end to end
-cargo run --example rag_run           # RAG, retrieved documents enter fenced as evidence
-cargo run --example reflection_graph  # a maker/critic reflection loop (cycles + a conditional edge)
-cargo run --example supervisor        # a supervisor routing to specialist worker nodes
-cargo run --example hitl_approval     # a human-in-the-loop approval gate (checkpoint + resume)
-cargo run --example split_relay       # sans-IO split/relay: inference anywhere, authority central
-cargo run --example chat_history      # a multi-turn transcript bounded by `TranscriptWindow`
-cargo run --example streaming_offline # token streaming: `Runner::run_streamed` + `RunnerEvent`
-```
+| You want to | Read |
+| --- | --- |
+| Decide whether it fits your project | [Decide if it fits](get-started/use-cases.md) |
+| Find the counterpart of what you use today | [Coming from LangChain](get-started/coming-from-langchain.md) |
+| Add the crate to a project | [Install](get-started/install.md) |
+| Run something in five minutes, with or without a model | [Quickstart](get-started/quickstart.md) |
+| Let the model call your code | [Add a tool](get-started/add-a-tool.md) |
+| Get a typed value instead of text | [Return a typed conclusion](get-started/typed-conclusions.md) |
+| Understand the loop before you build on it | [How a run works](concepts/how-a-run-works.md) |
+| Review what it defends against, and what it does not | [Security model](security/security-model.md) |
+| Connect your model, or write your own provider | [Connect a model](models/providers.md) |
+| Let a person approve an action | [Ask a person before an action](tools/approvals.md) |
+| Wire several steps together | [Build a workflow](workflows/build-a-workflow.md) |
+| Prepare a service for real traffic | [Go to production](operate/production.md) |
+| Run a program for the case you have | [Examples](reference/examples.md) |
+| Look up a type or a function | [API reference](reference/api/README.md) |
 
-Tools from an MCP server need the `mcp` feature:
+## How the samples are written
 
-```sh
-cargo run --features mcp --example mcp_tools    # a HOSTILE server: what admission refuses, and why
-cargo run --features mcp --example mcp_chatbot  # a support desk answering from real MCP tools
-```
+The Rust samples in this space are compiled against the published crate, and the whole programs are run. A sample with a `main` function is a whole program you can paste and run. A shorter one shows only the lines that matter and assumes what the [Quickstart](get-started/quickstart.md) sets up: `provider`, `params`, `caller` and `recorder`.
 
-Two further examples are deliberately **not** offline: they validate the framework against
-real model behavior on a live local [Ollama](https://ollama.com), and they name the models
-they need in their own headers:
+The [API reference](reference/api/README.md) explains every public type and function. It is written in the source code itself, so [docs.rs](https://docs.rs/polarstrike-agentic) and your editor show the same text.
 
-```sh
-cargo run --example live_validation   # needs `granite4.1:3b` + `nomic-embed-text` pulled
-cargo run --example live_advanced     # needs `qwen3:8b` (tool-capable) + `granite4.1:3b`
-```
+## Next steps
+
+* [Install](get-started/install.md)
+* [Quickstart](get-started/quickstart.md)
+* [How a run works](concepts/how-a-run-works.md)

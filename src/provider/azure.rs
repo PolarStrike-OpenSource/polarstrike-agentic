@@ -1,12 +1,7 @@
-//! The Azure OpenAI adapter: the OpenAI response shape behind Azure's request routing.
+//! Models in Azure OpenAI.
 //!
-//! The differences it absorbs: the URL is
-//! `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=…`, auth is
-//! the `api-key` header (not a bearer token), and the model is selected by the
-//! **deployment name in the URL**, the body carries no `model` field and
-//! [`ChatParams::model`] is ignored on the wire (it still keys caches and records).
-//! Responses are the standard chat-completions shape, so parsing is shared with
-//! [`OpenAiCompat`](super::openai::OpenAiCompat).
+//! The deployment in the address decides which model answers. The name in [`ChatParams`] is not
+//! sent, but it appears in the record and in the key of a cache.
 
 use super::BuildHttpClient;
 use std::time::Duration;
@@ -19,21 +14,19 @@ use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::Message;
 use crate::secret::SecretString;
 
-/// This adapter's [`Provider::id`].
+/// The name in the record: `azure_openai`.
 pub const PROVIDER_ID: &str = "azure_openai";
 
 /// The default `api-version` query parameter, a stable GA version; override with
 /// [`AzureOpenAi::with_api_version`] when your resource requires another.
 const DEFAULT_API_VERSION: &str = "2024-06-01";
 
-/// An Azure OpenAI resource + deployment.
-///
-/// # Examples
+/// A deployment in Azure OpenAI.
 ///
 /// ```
 /// use polarstrike_agentic::provider::azure::AzureOpenAi;
 ///
-/// // The deployment, not a model id, selects what serves the call.
+/// // The deployment decides which model answers.
 /// let provider = AzureOpenAi::new(
 ///     "https://my-resource.openai.azure.com",
 ///     "gpt-4o-prod",
@@ -51,8 +44,8 @@ pub struct AzureOpenAi {
 }
 
 impl AzureOpenAi {
-    /// An adapter for `endpoint` (e.g. `https://my-resource.openai.azure.com`) and the
-    /// named `deployment`. The key is required, Azure has no keyless mode on this wire.
+    /// Creates one for an address such as `https://my-resource.openai.azure.com` and the name of
+    /// a deployment.
     pub fn new(
         endpoint: impl Into<String>,
         deployment: impl Into<String>,
@@ -71,33 +64,25 @@ impl AzureOpenAi {
         }
     }
 
-    /// Override the `api-version` query parameter.
+    /// Changes the version of the API in the address.
     #[must_use]
     pub fn with_api_version(mut self, version: impl Into<String>) -> Self {
         self.api_version = version.into();
         self
     }
 
-    /// Switch to native tool-calling. Azure speaks the OpenAI wire, so pass the same specs
-    /// ([`ToolRegistry::native_specs`](crate::tool::ToolRegistry::native_specs) +
-    /// [`conclude_function_spec`](super::openai::conclude_function_spec)), they ride as
-    /// `tools` and `tool_calls` replies normalize into the kernel action shape unchanged.
+    /// Sends your tools for function calling. Get the list from
+    /// [`native_toolset`](crate::agentic_runner::native_toolset), and call
+    /// [`AgenticBuilder::native_tools`](crate::agentic_runner::AgenticBuilder::native_tools) on the
+    /// run.
     #[must_use]
     pub fn with_native_tools(mut self, specs: Vec<Value>) -> Self {
         self.native_tools = Some(specs);
         self
     }
 
-    /// Use a caller-supplied HTTP client instead of the built-in one.
-    ///
-    /// The seam for everything a network requires and this crate cannot guess: a private
-    /// CA bundle, a corporate egress proxy, client certificates for mTLS, connection-pool
-    /// tuning, or tracing middleware. Without it those are unreachable, an adapter that
-    /// builds its own client privately cannot be deployed inside an estate that mandates any
-    /// of them, whatever else the crate gets right.
-    ///
-    /// The client is used verbatim, **including its timeout**, which replaces this
-    /// adapter's default. Build the timeout into the client you pass.
+    /// Uses your own HTTP client, for example with a proxy or a private certificate authority.
+    /// Its time limit replaces the one of this crate, so set one.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Ok(http);

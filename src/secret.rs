@@ -1,28 +1,12 @@
-//! Credential containment: a string that cannot be printed, and a scrubber for text that
-//! might carry one.
-//!
-//! Two different problems, one module, because they are the same rule from two sides:
-//!
-//! - [`SecretString`] holds a credential the framework was *given* (an API key). It has no
-//!   [`Display`](std::fmt::Display), and its [`Debug`] prints a fixed redaction marker, so
-//!   a provider adapter can still `#[derive(Debug)]` without its key ever reaching a log
-//!   line, a span, or a panic message.
-//! - [`scrub`] sanitizes text the framework *received* (an upstream error body). Endpoints
-//!   echo request material into failure responses, so a captured body is a plausible route
-//!   for a key to arrive back inside an error and be logged by the consumer.
-//!
-//! Neither is a substitute for the other, and neither is optional: an adapter takes its key
-//! as a `SecretString`, and every captured response body passes through `scrub`.
+//! Two ways to keep a key out of your logs: a type that cannot be printed, and a function that
+//! removes keys from text.
 
 use std::fmt;
 
-/// A credential that cannot be printed.
+/// A key or password that cannot be printed.
 ///
-/// The inner value is reachable only through [`SecretString::expose`], a deliberately
-/// awkward name, because every call site is a place a secret leaves containment and should
-/// be visible in review. [`Debug`] renders `SecretString([REDACTED])` regardless of
-/// content, and [`Display`](std::fmt::Display) is **not implemented**, so `{}` on a secret
-/// is a compile error rather than a leak.
+/// `{}` does not compile, and `{:?}` shows `[REDACTED]`. So a struct that contains it can still
+/// derive `Debug`.
 ///
 /// ```
 /// use polarstrike_agentic::secret::SecretString;
@@ -30,27 +14,25 @@ use std::fmt;
 /// let key = SecretString::new("sk-live-abcdef0123456789");
 /// assert_eq!(format!("{key:?}"), "SecretString([REDACTED])");
 /// assert_eq!(key.expose(), "sk-live-abcdef0123456789");
-/// // `format!("{key}")` does not compile: SecretString has no Display.
+/// // `format!("{key}")` does not compile, so a key cannot be printed by accident.
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
 
 impl SecretString {
-    /// Contain a credential.
+    /// Stores a key.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 
-    /// The contained credential, in the clear.
-    ///
-    /// Call this only where the secret is actually used, building an `Authorization`
-    /// header, signing a request. Never to log, compare loosely, or format it.
+    /// Returns the key in plain text. Call it only where the key is used, such as in a header,
+    /// and never to print or log it.
     pub fn expose(&self) -> &str {
         &self.0
     }
 
-    /// Whether the contained credential is empty. Useful for a configuration check that
-    /// must not expose the value.
+    /// Returns `true` if the key is empty. Use it to check a configuration without reading the
+    /// key.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -74,31 +56,19 @@ impl From<&str> for SecretString {
     }
 }
 
-/// The marker substituted for every secret-shaped run [`scrub`] removes.
+/// The text that replaces a key: `[REDACTED]`.
 pub const REDACTION: &str = "[REDACTED]";
 
-/// Replace secret-shaped substrings in `text` with [`REDACTION`].
+/// Replaces everything that looks like a key.
 ///
-/// Applied to every upstream response body the framework captures into a
-/// `ProviderError` (client ring), because endpoints routinely echo
-/// request material, including the `Authorization` header that failed, back in an error
-/// payload, and consumers log those errors.
+/// The providers of this crate use it for error messages, because many services repeat the
+/// request in their errors, with the key in it. It finds the text after `Bearer`, keys that
+/// start with a known prefix such as `sk-` or `ghp_`, and long runs of characters that look
+/// random.
 ///
-/// What it removes, deliberately conservative so a real diagnostic (`model not found`,
-/// `context length exceeded`) survives intact:
-///
-/// - a bearer token following `Bearer` / `bearer`;
-/// - a vendor-prefixed key, `sk-` (which covers `sk-ant-` and `sk-proj-`), `ghp_`, `gho_`,
-///   `ghs_`, `xoxb-`, `xoxp-`, `AIza`;
-/// - any unbroken run of 32+ characters over `[A-Za-z0-9-_+]` that *also* carries a digit or
-///   mixes case, the density an opaque credential has and prose does not. A run that is all
-///   one case with no digit is left alone. `.` and `/` are not token characters, so a
-///   standard-alphabet base64 credential splits at every `/` and each fragment is judged on
-///   its own length.
-///
-/// It is a containment layer, not a guarantee: a credential shaped like an English word
-/// survives it. The primary defense is that adapters never put a key where it can be
-/// echoed in the first place, this catches what the endpoint sends back.
+/// It recognizes shapes. A short password in the middle of a sentence stays, and so can a key
+/// that contains a slash. Keep your own keys in a [`SecretString`], so that they never reach a
+/// text at all.
 ///
 /// ```
 /// use polarstrike_agentic::secret::scrub;
@@ -107,26 +77,10 @@ pub const REDACTION: &str = "[REDACTED]";
 /// let safe = scrub(body);
 /// assert!(!safe.contains("sk-live"));
 /// assert!(safe.contains("invalid key"));
-/// // A plain diagnostic is untouched.
+/// // A normal error message stays as it is.
 /// assert_eq!(scrub("model gpt-9 not found"), "model gpt-9 not found");
 /// ```
 #[must_use]
-/// # What this does not catch
-///
-/// The tokenizer splits on `/`, so a base64 credential containing one is measured in pieces:
-/// an AWS secret access key (`wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`) becomes three runs
-/// of 13, 7 and 18 characters and none reaches the 32-character floor.
-///
-/// Adding `/` to the token alphabet closes that, and was measured before being rejected: across
-/// eight realistic error lines it newly redacted an Azure *deployment name*
-/// (`.../deployments/gpt4`), a `file not found:` path, and an S3 artifact key, three of
-/// eight, and in each case the exact substring an operator needs to act on the error. A
-/// redactor that eats the diagnosis to catch one more shape has moved the damage rather than
-/// removed it, so the trade was declined and written down instead.
-///
-/// This is the *heuristic* half, and `SECURITY.md` already scopes it: a bypass of the
-/// heuristic is a hardening suggestion, a bypass of the mechanism is a vulnerability. Put
-/// credentials in [`SecretString`] and they never reach here at all.
 pub fn scrub(text: &str) -> String {
     // Distinctive enough that nothing else in an error body starts with them. `sk_` is
     // Stripe's spelling of the same idea as `sk-`; `AKIA` is an AWS access key id, which is

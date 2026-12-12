@@ -1,144 +1,54 @@
-//! OpenTelemetry GenAI spans, emitted through `tracing` so the crate exports nothing itself.
+//! Spans for tracing, with the names of the OpenTelemetry conventions for generative AI.
 //!
-//! A run produces three things worth seeing in a trace: the model rounds, the tool calls, and
-//! the workflow that contains them. This module emits exactly those, named and attributed
-//! according to the [OpenTelemetry GenAI semantic
-//! conventions](https://github.com/open-telemetry/semantic-conventions-genai), so a span from
-//! this crate lands in the same dashboards as one from any other instrumented system.
+//! With the feature `tracing`, the crate creates a span for each run, each call of a model and
+//! each tool. It sends nothing anywhere. Connect a `tracing` subscriber that exports to the
+//! place you use. Prompts and results of tools are not part of a span.
 //!
-//! # Why this is `tracing` and not an OpenTelemetry dependency
-//!
-//! Libraries instrument; applications export. Taking `opentelemetry`, `opentelemetry_sdk` and
-//! an OTLP exporter into *this* crate's dependency tree would be a poor trade in particular,
-//! because a tight, audited tree is part of what it is selling, and it would force one
-//! exporter, one runtime, and one release cadence on every consumer.
-//!
-//! So the crate emits `tracing` spans carrying the conventional field names, and the consumer
-//! bridges them with [`tracing-opentelemetry`](https://docs.rs/tracing-opentelemetry), which
-//! is the standard Rust path and is about ten lines:
-//!
-//! ```ignore
-//! // In the APPLICATION, not this crate.
-//! use tracing_subscriber::layer::SubscriberExt;
-//!
-//! let tracer = opentelemetry_otlp::new_pipeline()
-//!     .tracing()
-//!     .install_batch(opentelemetry_sdk::runtime::Tokio)?;
-//!
-//! tracing::subscriber::set_global_default(
-//!     tracing_subscriber::registry()
-//!         .with(tracing_opentelemetry::layer().with_tracer(tracer)),
-//! )?;
-//! // Every span below now reaches your collector, with the GenAI attributes intact.
-//! ```
-//!
-//! Nothing here requires that bridge. With a plain `fmt` subscriber the same spans print
-//! locally; with no subscriber at all they cost approximately nothing.
-//!
-//! # What is emitted
-//!
-//! | Span | When | Key attributes |
-//! |---|---|---|
-//! | `chat {model}` | one per model round, from the `Runner` | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` |
-//! | `execute_tool {tool}` | one per tool dispatch, from `ToolRegistry::dispatch`, including dispatches made directly, outside any run | `gen_ai.tool.name`, `gen_ai.tool.call.result` (`ok` / `error` / `denied`) |
-//! | `invoke_workflow {name}` | the consumer wraps a run with `workflow_span` | `gen_ai.operation.name` |
-//!
-//! `gen_ai.provider.name` names the endpoint that **served**, which through a failover chain
-//! is not knowable when the round starts, see `chat_span` for why that is worth a paragraph.
-//!
-//! (Those three are plain code spans rather than intra-doc links on purpose: the functions
-//! live behind the `tracing` feature, and a link from these always-present module docs would
-//! be an unresolved-link warning in every build that leaves the feature off.)
-//!
-//! Two deliberate departures from the conventions, both worth stating because a reader
-//! checking this against the spec will notice:
-//!
-//! * **`invoke_workflow`** is used for a whole run, rather than the convention's
-//!   autonomy-flavoured alternative. A run here is a bounded workflow with a declared budget
-//!   and a schema-validated conclusion, which `invoke_workflow` describes accurately, and
-//!   the alternative spelling is a term this estate forbids in source. The convention's
-//!   orchestration-level values are marked *development* stability in any case, so this is
-//!   not a departure from anything settled; the `chat` and token-usage attributes, which are
-//!   the stable ones, are used verbatim.
-//! * **No prompt or completion content is put on a span.** The conventions define optional
-//!   content-capture events, and this crate does not emit them. Content is exactly what the
-//!   trust model treats as untrusted and what a credential leak would ride on; putting it in
-//!   a trace exports it to wherever traces go, usually with weaker access control than the
-//!   audit trail. [`StepRecord`](crate::step::StepRecord) is where content belongs, and it
-//!   stays under the consumer's `Recorder` (client ring).
-//!
-//!   **One exception, stated because a sweeping "never" would be false.** When a reply fails
-//!   to parse as an action, the session emits a `tracing` *event* carrying a scrubbed,
-//!   300-character excerpt of that reply. A protocol violation is the one case where an
-//!   operator cannot diagnose anything without seeing what the model actually said, a
-//!   refusal, prose, half a JSON object, and the alternative is a metric that says
-//!   "something went wrong" forever. It is an event rather than a span attribute, but under
-//!   `tracing-opentelemetry` an event becomes a span event, so it does reach the collector:
-//!   treat trace access as content access. The excerpt passes through
-//!   [`scrub`](crate::secret::scrub) before it is bounded.
-//!
-//! Token counts, model identity and outcomes are metadata, not content, so those do travel.
+//! The names are available without the feature too, for spans of your own.
 
-/// The `gen_ai.operation.name` values this crate emits.
+/// The values of `gen_ai.operation.name`.
 pub mod operation {
-    /// One model round trip.
+    /// A call of a model.
     pub const CHAT: &str = "chat";
-    /// One tool dispatch.
+    /// A call of a tool.
     pub const EXECUTE_TOOL: &str = "execute_tool";
-    /// One bounded run, containing its rounds and tools.
+    /// A whole run.
     pub const INVOKE_WORKFLOW: &str = "invoke_workflow";
 }
 
-/// Attribute keys, spelled once so a typo cannot silently produce an unqueryable span.
+/// The names of the fields in a span.
 pub mod attribute {
-    /// The operation this span represents.
+    /// What the span is about.
     pub const OPERATION_NAME: &str = "gen_ai.operation.name";
-    /// The provider that served the round (the adapter that actually ran).
+    /// The provider that answered.
     pub const PROVIDER_NAME: &str = "gen_ai.provider.name";
-    /// The model the caller asked for.
+    /// The model you asked for.
     pub const REQUEST_MODEL: &str = "gen_ai.request.model";
-    /// The model the endpoint reported serving, which is not always the one requested.
+    /// The model that answered.
     pub const RESPONSE_MODEL: &str = "gen_ai.response.model";
-    /// Prompt tokens.
+    /// The tokens sent.
     pub const INPUT_TOKENS: &str = "gen_ai.usage.input_tokens";
-    /// Completion tokens.
+    /// The tokens received.
     pub const OUTPUT_TOKENS: &str = "gen_ai.usage.output_tokens";
-    /// The tool being executed.
+    /// The name of the tool.
     pub const TOOL_NAME: &str = "gen_ai.tool.name";
-    /// How a tool call ended: `ok`, `error`, or `denied`.
+    /// How the call of the tool ended.
     pub const TOOL_RESULT: &str = "gen_ai.tool.call.result";
 }
 
-/// How a tool dispatch ended, as the value of [`attribute::TOOL_RESULT`].
-///
-/// `denied` is separated from `error` on purpose: a tool the registry refused is a *policy*
-/// outcome, and an operator watching for excessive-agency signals wants to filter on it
-/// without wading through ordinary failures.
+/// The values of `TOOL_RESULT`. Refused calls have their own value, so you can watch them
+/// separately from failures.
 pub mod tool_result {
-    /// The tool ran and returned.
+    /// The tool returned a result.
     pub const OK: &str = "ok";
     /// The tool ran and failed.
     pub const ERROR: &str = "error";
-    /// The registry refused the call, unknown name, missing permission, non-repeatable.
+    /// The registry refused the call.
     pub const DENIED: &str = "denied";
 }
 
-/// Emit a `chat {model}` span for one model round.
-///
-/// Returns the span so the caller can record the provider, the response model and the usage
-/// once the reply is in, none of which are known when the round starts.
-///
-/// # Why the provider is not an argument
-///
-/// It would be easy to name the provider here, from the configured adapter. It would also be
-/// wrong in the configuration this crate recommends: a
-/// `FallbackProvider` cannot say which endpoint
-/// will serve until one does, so it reports `Provider::id`'s
-/// `"unknown"` default, and every decorator above it faithfully passes that up. A trace whose
-/// `gen_ai.provider.name` reads `unknown` on every span is worse than no attribute, it looks
-/// like coverage. So the field is declared empty and filled from
-/// `ChatReply::provider`, which is the endpoint that
-/// actually ran, or by [`record_chat_failure`] when nothing served at all.
+/// Creates the span for a call of a model. Add who answered with [`record_chat_reply`]
+/// afterwards.
 #[cfg(feature = "tracing")]
 #[must_use]
 pub fn chat_span(request_model: &str) -> tracing::Span {
@@ -156,10 +66,7 @@ pub fn chat_span(request_model: &str) -> tracing::Span {
     )
 }
 
-/// Record the reply's attribution and usage onto a [`chat_span`].
-///
-/// `provider` is the endpoint that *served*, not the adapter that was configured, pass
-/// `ChatReply::provider`.
+/// Adds who answered and how many tokens were used.
 #[cfg(feature = "tracing")]
 pub fn record_chat_reply(
     span: &tracing::Span,
@@ -174,23 +81,13 @@ pub fn record_chat_reply(
     span.record(attribute::OUTPUT_TOKENS, output);
 }
 
-/// Record who was *asked* onto a [`chat_span`] whose round produced no reply.
-///
-/// A round that timed out or errored still names a provider, so the span is queryable
-/// alongside the successful ones rather than dropping out of a `group by provider`.
+/// Adds which provider was asked when there was no reply.
 #[cfg(feature = "tracing")]
 pub fn record_chat_failure(span: &tracing::Span, provider: &str) {
     span.record(attribute::PROVIDER_NAME, provider);
 }
 
-/// Emit an `execute_tool {name}` span for one dispatch.
-///
-/// Emitted by `ToolRegistry::dispatch` itself rather
-/// than by the `Runner`, so a tool called straight from a workflow
-/// node, or from any other code holding the registry, is instrumented on the same terms as
-/// one the model asked for. Instrumenting the caller instead would have made the coverage a
-/// property of *how* the tool was reached, which is precisely the detail an operator auditing
-/// tool use cannot be expected to know.
+/// Creates the span for a call of a tool. `ToolRegistry::dispatch` does this for you.
 #[cfg(feature = "tracing")]
 #[must_use]
 pub fn tool_span(tool: &str) -> tracing::Span {
@@ -203,7 +100,7 @@ pub fn tool_span(tool: &str) -> tracing::Span {
     )
 }
 
-/// Emit an `invoke_workflow {name}` span covering a whole run.
+/// Creates the span for a whole run.
 #[cfg(feature = "tracing")]
 #[must_use]
 pub fn workflow_span(name: &str) -> tracing::Span {

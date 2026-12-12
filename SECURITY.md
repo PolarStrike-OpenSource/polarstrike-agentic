@@ -81,6 +81,5 @@ broken. **An update whose checks have not run is an unreviewed update.**
 
 ## Supported versions
 
-The latest minor of the current major receives fixes. `1.0.0` is the first published
-version, so today that is `1.0.x` and nothing else. There is no earlier release to
-support, and no supported version has ever been superseded.
+The latest minor of the current major receives fixes. Today that is the
+latest `1.0.x`.

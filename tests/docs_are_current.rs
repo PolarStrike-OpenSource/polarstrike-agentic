@@ -37,6 +37,41 @@ fn names(haystack: &str, needle: &str) -> bool {
     })
 }
 
+/// Every page under `docs/`, at any depth: the path inside `docs/` and the text.
+fn doc_pages() -> Vec<(String, String)> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("docs/ exists").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                out.push(path);
+            }
+        }
+    }
+    let docs = root().join("docs");
+    let mut paths = Vec::new();
+    collect(&docs, &mut paths);
+    paths.sort();
+    assert!(
+        paths.len() > 50,
+        "found only {} pages in docs/, so the walk has gone stale",
+        paths.len()
+    );
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(&docs)
+                .expect("inside docs/")
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let text = std::fs::read_to_string(&path).expect("readable doc");
+            (name, text)
+        })
+        .collect()
+}
+
 fn read(relative: &str) -> String {
     let path = root().join(relative);
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {relative}: {error}"))
@@ -87,11 +122,8 @@ fn every_example_is_reachable_from_the_readme_or_the_docs() {
     // that would have caught the composition example and both MCP examples being absent
     // from the README table while the prose above it counted them.
     let mut prose = read("README.md");
-    for entry in std::fs::read_dir(root().join("docs")).expect("docs/ exists") {
-        let path = entry.expect("readable dir entry").path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            prose.push_str(&std::fs::read_to_string(&path).expect("readable doc"));
-        }
+    for (_, text) in doc_pages() {
+        prose.push_str(&text);
     }
     let unreachable: Vec<String> = examples_on_disk()
         .into_iter()
@@ -556,6 +588,11 @@ fn the_readme_quotes_the_real_number_of_proven_guarantees() {
         "the README quotes a guarantee count that no longer matches the {baits} baits in \
          scripts/prove-guarantees.py"
     );
+    assert!(
+        read("docs/security/check-the-guarantees.md")
+            .contains(&format!("For each of its {baits} guarantees")),
+        "docs/security/check-the-guarantees.md quotes a number that is not {baits}"
+    );
 }
 
 /// Every `Type::method` pair in `text`, generic arguments discarded.
@@ -717,21 +754,12 @@ fn a_compiled_sample_is_self_contained_and_no_sample_hides_lines() {
     // buries the thing it is illustrating.
     //
     // So the rule the repository actually follows, and now keeps: a block is compiled if and
-    // only if it is self-contained. Today that is exactly one block (the README quickstart,
-    // `rust,no_run` with a real `fn main`), and twenty-four fragments marked `ignore` whose
-    // API paths are checked by the test below instead.
+    // only if it is self-contained. A fragment is marked `ignore` and its API paths are
+    // checked by the test below instead. The samples of the guides are also compiled for
+    // real, with the values each page introduces, by `scripts/check-samples.py` in the
+    // documentation repository, which runs the complete ones and compares what they print.
     let mut sources = vec![("README.md".to_string(), read("README.md"))];
-    for entry in std::fs::read_dir(root().join("docs")).expect("docs/ exists") {
-        let path = entry.expect("readable dir entry").path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            sources.push((name, std::fs::read_to_string(&path).expect("readable doc")));
-        }
-    }
+    sources.extend(doc_pages());
 
     let mut blocks = 0;
     let mut hides_lines = Vec::new();
@@ -781,8 +809,8 @@ fn a_compiled_sample_is_self_contained_and_no_sample_hides_lines() {
 
 #[test]
 fn no_doc_sample_names_an_api_that_does_not_exist() {
-    // Twenty-four of the twenty-five Rust samples across README.md and docs/ are
-    // `rust,ignore`, and only README.md is pulled into rustdoc at all (src/lib.rs). So the
+    // Nearly all Rust samples across README.md and docs/ are `rust,ignore`, and only
+    // README.md is pulled into rustdoc at all (src/lib.rs). So the
     // samples a reader copies are the one part of this repository that cannot fail when the
     // API moves underneath them, in a crate whose entire argument is that a document
     // outrunning its code is the defect.
@@ -802,11 +830,8 @@ fn no_doc_sample_names_an_api_that_does_not_exist() {
     let known_types: BTreeSet<&String> = exposed.iter().map(|(name, _)| name).collect();
 
     let mut prose = read("README.md");
-    for entry in std::fs::read_dir(root().join("docs")).expect("docs/ exists") {
-        let path = entry.expect("readable dir entry").path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            prose.push_str(&std::fs::read_to_string(&path).expect("readable doc"));
-        }
+    for (_, text) in doc_pages() {
+        prose.push_str(&text);
     }
     // The per-example READMEs too, 24 more shipped documents naming API paths, and the
     // ones a reader is most likely to copy from, since each sits beside runnable code. They
@@ -936,52 +961,54 @@ fn the_readme_does_not_undercount_the_test_suite() {
 
 #[test]
 fn no_packaged_document_links_to_an_unpackaged_one() {
-    // `docs/use-cases.md` was linked from two shipped documents and excluded from the
-    // package, so on crates.io and docs.rs those links led nowhere. The manifest ships docs
-    // file-by-file on purpose, an internal working document must not ride along, which
-    // makes exactly this mistake easy.
-    let manifest = read("Cargo.toml");
-    let packaged = |name: &str| manifest.contains(&format!("\"docs/{name}\""));
-
+    // A page was once linked from two shipped documents and excluded from the package, so on
+    // crates.io and docs.rs those links led nowhere. Everything in docs/ ships now, and the
+    // table of contents is the list of what belongs there: a working document that is in the
+    // folder and not in the list must not ride along.
+    assert!(
+        read("Cargo.toml").contains("\"docs/**\""),
+        "Cargo.toml no longer packages docs/**, so links between the pages can break"
+    );
+    let contents = read("docs/SUMMARY.md");
+    let mut unlisted = Vec::new();
     let mut broken = Vec::new();
-    for entry in std::fs::read_dir(root().join("docs")).expect("docs/ exists") {
-        let path = entry.expect("readable dir entry").path();
-        let Some(from) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if path.extension().is_none_or(|ext| ext != "md") || !packaged(from) {
-            continue; // only PACKAGED docs make a promise to a crates.io reader
+    let mut links = 0usize;
+    for (name, body) in doc_pages() {
+        if name != "SUMMARY.md" && !contents.contains(&format!("]({name})")) {
+            unlisted.push(name.clone());
         }
-        let body = std::fs::read_to_string(&path).expect("readable doc");
-        for target in sibling_links(&body) {
-            if root().join("docs").join(&target).exists() && !packaged(&target) {
-                broken.push(format!("{from} -> {target}"));
+        let folder = root().join("docs").join(&name);
+        let folder = folder.parent().expect("a page is in a folder");
+        for target in relative_links(&body) {
+            links += 1;
+            if !folder.join(&target).is_file() {
+                broken.push(format!("{name} -> {target}"));
             }
         }
     }
+    assert!(links > 200, "found only {links} links, the scan went stale");
+    assert!(
+        unlisted.is_empty(),
+        "these pages ship and are missing from docs/SUMMARY.md: {unlisted:?}"
+    );
     assert!(
         broken.is_empty(),
-        "packaged docs linking to unpackaged siblings (add them to Cargo.toml `include`, or \
-         stop linking them): {broken:?}"
+        "these pages link to a file that does not exist: {broken:?}"
     );
 }
 
-/// Markdown links to a sibling `.md` file in the same directory.
+/// Markdown links to another `.md` file, without the anchor.
 ///
-/// Deliberately simple: it looks for `](name.md` and takes the file name. Anything with a
-/// path separator or a URL scheme is somebody else's problem and is skipped, which keeps this
-/// helper from becoming a markdown parser.
-fn sibling_links(body: &str) -> Vec<String> {
+/// Deliberately simple: it looks for `](path.md`. Anything with a URL scheme is skipped, which
+/// keeps this helper from becoming a markdown parser. `scripts/check-links.py` also checks the
+/// anchors.
+fn relative_links(body: &str) -> Vec<String> {
     body.match_indices("](")
         .filter_map(|(at, _)| {
             let rest = &body[at + 2..];
             let end = rest.find(')')?;
             let target = rest[..end].split('#').next()?.trim();
-            let is_sibling = target.ends_with(".md")
-                && !target.contains('/')
-                && !target.contains(':')
-                && Path::new(target).file_name().is_some();
-            is_sibling.then(|| target.to_string())
+            (target.ends_with(".md") && !target.contains(':')).then(|| target.to_string())
         })
         .collect()
 }
@@ -1076,50 +1103,22 @@ fn no_recorded_output_is_mojibake() {
 }
 
 #[test]
-fn the_cookbook_links_every_example_and_links_nothing_missing() {
-    // docs/cookbook.md is the map: it is the only page that can tell a reader WHICH example
-    // to open, because a per-example README does not know the others exist. A map missing a
-    // destination is worse than no map, the example is unreachable for anyone browsing
-    // docs/ rather than the filesystem.
-    //
-    // It used to carry the explanations too, for ten of the twenty-four, each a shorter
-    // paraphrase of that example's own header. Those moved next to the code; this checks the
-    // remaining job is done completely.
-    let cookbook = read("docs/cookbook.md");
-    let mut unlinked = Vec::new();
-    for name in examples_on_disk() {
-        let link = format!("../examples/{name}/README.md");
-        if !cookbook.contains(&link) {
-            unlinked.push(name);
-        }
-    }
-    assert!(
-        unlinked.is_empty(),
-        "examples not linked from docs/cookbook.md: {unlinked:?}"
-    );
-
-    // ...and every link it does carry must resolve, so a renamed example cannot leave a
-    // dangling row behind.
-    let mut dangling = Vec::new();
-    let mut rest = cookbook.as_str();
-    while let Some(at) = rest.find("../examples/") {
-        rest = &rest[at + "../examples/".len()..];
-        let Some(end) = rest.find("/README.md") else {
-            break;
-        };
-        let name = &rest[..end];
-        if !root()
-            .join("examples")
-            .join(name)
-            .join("README.md")
-            .is_file()
-        {
-            dangling.push(name.to_string());
-        }
-    }
-    assert!(
-        dangling.is_empty(),
-        "docs/cookbook.md links examples that do not exist: {dangling:?}"
+fn the_examples_page_links_every_example_and_links_nothing_missing() {
+    // docs/reference/examples.md is the map: it is the only page that can tell a reader WHICH
+    // example to open, because a per-example README does not know the others exist. A map
+    // missing a destination is worse than no map, the example is unreachable for anyone
+    // browsing docs/ rather than the filesystem.
+    const LINK: &str = "/tree/main/examples/";
+    let page = read("docs/reference/examples.md");
+    let linked: BTreeSet<String> = page
+        .match_indices(LINK)
+        .filter_map(|(at, _)| page[at + LINK.len()..].split(')').next())
+        .map(str::to_string)
+        .collect();
+    let on_disk: BTreeSet<String> = examples_on_disk().into_iter().collect();
+    assert_eq!(
+        linked, on_disk,
+        "docs/reference/examples.md and the examples/ folder do not list the same examples"
     );
 }
 
@@ -2116,7 +2115,7 @@ fn a_module_that_needs_the_client_ring_is_gated_behind_it() {
 fn everything_the_unreleased_changelog_says_it_added_actually_exists() {
     // The CHANGELOG is the document a consumer migrates from, and nothing checked the API
     // paths in it, `no_doc_sample_names_an_api_that_does_not_exist` reads README.md,
-    // docs/*.md and the example READMEs, and stops there.
+    // docs/ and the example READMEs, and stops there.
     //
     // It had a ghost: an **Added** entry for `AgenticSession::note`, a method added and then
     // folded into `record_note` inside the same unreleased cycle. A reader of that entry
@@ -2904,30 +2903,11 @@ fn every_enum_variant_named_in_the_docs_exists() {
         variants.len()
     );
 
-    // Only prose a consumer actually receives. `docs/` ships file-by-file rather than by
-    // glob, and the one file left out declares itself unpublished - it is a design log, so it
-    // names API that is proposed rather than built. Holding a roadmap to "this exists today"
-    // would be wrong, and hardcoding its name here would be an exemption; reading the ship
-    // list from Cargo.toml asks the question the gate actually means.
-    let manifest = std::fs::read_to_string(root().join("Cargo.toml")).expect("Cargo.toml");
-    let ships = |path: &Path| -> bool {
-        let Ok(relative) = path.strip_prefix(root()) else {
-            return true;
-        };
-        let relative = relative
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        if !relative.starts_with("docs/") {
-            return true; // examples/** and README.md ship wholesale
-        }
-        manifest.contains(&format!("\"{relative}\""))
-    };
-
+    // All of it ships: docs/**, examples/** and README.md.
     let mut prose = Vec::new();
     files_with(&root().join("docs"), "md", &mut prose);
     files_with(&root().join("examples"), "md", &mut prose);
     prose.push(root().join("README.md"));
-    prose.retain(|path| ships(path));
     assert!(prose.len() > 20, "found only {} prose files", prose.len());
 
     let mut wrong = Vec::new();
@@ -4148,22 +4128,12 @@ fn every_provider_door_meets_its_obligations_or_forwards() {
 
 /// The security model counts its own defences in prose, and nothing read the prose.
 ///
-/// `docs/security-model.md` lists the defences as a numbered list, and then says how many of
-/// them the proving harness holds down: *"Fourteen of the sixteen above are covered that way.
-/// Two are not, and the reason is worth stating, because an absence in that list otherwise
-/// reads as a gap."* Both halves are load-bearing, the second sentence exists so that a
-/// reader who counts the baits and finds two missing does not conclude the crate is lying.
+/// `docs/security/security-model.md` lists the defences in a table, and then says in words how
+/// many there are and that each one has a test that breaks it.
 ///
-/// A seventeenth defence added to the list leaves all three numbers stale, and the paragraph
-/// still reads as though every defence were accounted for. That is this crate's most familiar
-/// shape: a table that lists a subset passes perfectly, and the prose around it goes on
-/// asserting completeness it no longer has.
-///
-/// So the three spelled numbers are checked against the two structural facts: how many
-/// defences the list actually has, and how many the enforcement section actually exempts.
-/// It does NOT check that the other fourteen each have a bait, no mapping from a defence
-/// number to a bait exists, and inventing a hand-written one here would be the same defect
-/// one level up. What it checks is that the arithmetic cannot go quietly stale.
+/// `--check-defences` in `scripts/prove-guarantees.py` proves the second half. This holds the
+/// number itself: a defence added to the table without the sentence leaves a page that
+/// asserts completeness it no longer has.
 #[test]
 fn the_security_model_counts_its_own_defences_correctly() {
     /// The spelled forms that appear in this paragraph, and any a future edit might reach for.
@@ -4197,11 +4167,11 @@ fn the_security_model_counts_its_own_defences_correctly() {
             .map(|(_, value)| *value)
     }
 
-    let doc = read("docs/security-model.md");
+    let doc = read("docs/security/security-model.md");
     fn section<'a>(doc: &'a str, heading: &str) -> &'a str {
         let start = doc
             .find(heading)
-            .unwrap_or_else(|| panic!("{heading} is gone from docs/security-model.md"))
+            .unwrap_or_else(|| panic!("{heading} is gone from docs/security/security-model.md"))
             + heading.len();
         let rest = &doc[start..];
         match rest.find("\n## ") {
@@ -4210,85 +4180,26 @@ fn the_security_model_counts_its_own_defences_correctly() {
         }
     }
 
-    // Structural fact one: how many defences the list has.
-    let listed = section(&doc, "## The defenses, layer by layer")
+    // One row for each defence, after the header and its rule.
+    let table = section(&doc, "## How each defense works");
+    let listed = table
         .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with(|c: char| c.is_ascii_digit())
-                && trimmed.contains(". **")
-                && line.starts_with(|c: char| c.is_ascii_digit())
-        })
-        .count();
+        .filter(|line| line.starts_with('|'))
+        .count()
+        .saturating_sub(2);
     assert!(
         listed >= 10,
-        "found only {listed} numbered defences, the list scan broke, and a scan that finds \
+        "found only {listed} defences, the table scan broke, and a scan that finds \
          nothing agrees with any number the prose cares to state"
     );
 
-    // Structural fact two: how many the enforcement section exempts from having a bait.
-    let enforcement = section(&doc, "## How each defence is enforced");
-    let exempted = enforcement
-        .lines()
-        .filter(|line| {
-            line.starts_with("- **")
-                && line
-                    .trim_start_matches("- **")
-                    .starts_with(|c: char| c.is_ascii_digit())
-        })
-        .count();
-    // Zero is now the right answer: both structural defences gained a bait, so nothing is
-    // exempt. The count still matters -- re-introducing an exemption without changing the
-    // sentence above makes the arithmetic disagree, which is the whole mechanism.
-
-    // The claim: "<N> of the <M> above are covered that way. <K> are not"
-    let sentence = enforcement
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(6)
-        .find(|window| window[1] == "of" && window[2] == "the" && window[4] == "above")
-        .map(|window| (window[0].to_string(), window[3].to_string()))
-        .expect(
-            "the enforcement section no longer says \"<N> of the <M> above\", the sentence \
-             this test reads was reworded, so reword the test with it rather than deleting it",
-        );
-    let covered = spelled(&sentence.0)
-        .unwrap_or_else(|| panic!("`{}` is not a number word this test knows", sentence.0));
-    let total = spelled(&sentence.1)
-        .unwrap_or_else(|| panic!("`{}` is not a number word this test knows", sentence.1));
-
-    assert_eq!(
-        total, listed,
-        "the security model says there are {total} defences and lists {listed}"
-    );
-    assert_eq!(
-        covered,
-        listed - exempted,
-        "the security model claims {covered} defences are held down by a bait, but it lists \
-         {listed} and exempts {exempted} of them, which is {}",
-        listed - exempted
-    );
-
-    // The count has a second home, and a number with two homes has two chances to be wrong.
-    // `workflows.md` calls marker scanning "two of the sixteen defences" while explaining
-    // what a graph node could not reach -- a sentence with nothing to do with the list it is
-    // counting, which is exactly why nobody would think to update it.
-    let mut sources = vec![root().join("README.md")];
-    for entry in std::fs::read_dir(root().join("docs")).expect("docs/ exists") {
-        let path = entry.expect("a directory entry").path();
-        if path.extension().is_some_and(|e| e == "md") {
-            sources.push(path);
-        }
-    }
+    // Every page that states the number is read, because a number with two homes has two
+    // chances to be wrong.
+    let mut sources = vec![("README.md".to_string(), read("README.md"))];
+    sources.extend(doc_pages());
     let mut disagreeing = Vec::new();
     let mut mentions = 0usize;
-    for path in sources {
-        let name = path
-            .file_name()
-            .expect("a file name")
-            .to_string_lossy()
-            .to_string();
-        let text = std::fs::read_to_string(&path).expect("a readable document");
+    for (name, text) in sources {
         let words: Vec<&str> = text.split_whitespace().collect();
         for pair in words.windows(2) {
             let noun = pair[1].trim_end_matches([',', '.', ';', ':', '*']);
@@ -4307,7 +4218,7 @@ fn the_security_model_counts_its_own_defences_correctly() {
         }
     }
     // A scan that matches nothing agrees with every number, so say how many it found.
-    // There is one today: `workflows.md`. If a rewording drops it this fails rather than
+    // There is one today: the security model. If a rewording drops it this fails rather than
     // going quiet, and a quiet version of this check reads exactly like a correct one.
     assert!(
         mentions >= 1,
@@ -4692,7 +4603,7 @@ fn every_type_holding_a_secret_is_named_by_the_key_rendering_test() {
 
 /// `Protocol::parse` is reached from exactly one place, and never from the evidence path.
 ///
-/// This is defence 1, and `docs/security-model.md` names it as one of only two defences with
+/// This is defence 1, and `docs/security/security-model.md` names it as one of only two defences with
 /// no bait: *"enforced by there being exactly **one** call to `Protocol::parse` in the
 /// session, on the model-reply path. `feed_tool_results` never reaches it. Evidence
 /// containing action-shaped JSON is inert because nothing parses evidence, not because a
@@ -5062,13 +4973,10 @@ fn the_stability_migration_table_still_names_the_old_wire_key() {
 
 /// Every passage that tells the wire-name migration story still names the old key.
 ///
-/// The table check above guards `STABILITY.md`. The fact is stated in five places, the two
-/// record structs' field docs, the changelog entry, the records guide, and the stability
-/// note, and a sweep does not walk one file. The third occurrence of this damage flattened
-/// `STABILITY.md` *and* `docs/records-and-eval.md` in the same pass; only the first had a
-/// gate, and the guide's sentence ("every field serializes under its own name, `realm`
-/// included; it briefly serialized as `realm`") contradicts itself on one line and nothing
-/// noticed.
+/// The table check above guards one table in `STABILITY.md`. The fact can be stated in prose
+/// anywhere, and a sweep does not walk one file. One flattened a guide as well, whose
+/// sentence ("every field serializes under its own name, `realm` included; it briefly
+/// serialized as `realm`") then contradicted itself on one line, and nothing noticed.
 ///
 /// The arrow check below cannot see it either: that damage leaves no `` `X` -> `X` `` behind,
 /// only a sentence promising to name an older name and then naming the current one.
@@ -5078,7 +4986,7 @@ fn the_stability_migration_table_still_names_the_old_wire_key() {
 /// sweep has no reason to touch those words. Each discovered passage must contain the old key,
 /// spelled by construction here for the reason the test above spells it that way.
 ///
-/// The five known homes are asserted present as well, so a sweep that *deletes* a statement
+/// The stability policy is asserted present as well, so a sweep that *deletes* the statement
 /// rather than flattening it does not shrink the gate's reach to nothing and pass.
 #[test]
 fn every_passage_about_the_wire_rename_still_names_the_key_it_renamed() {
@@ -5157,24 +5065,16 @@ fn every_passage_about_the_wire_rename_still_names_the_key_it_renamed() {
         }
     }
 
-    // A discovery gate that discovers nothing is a gate that passes. These four files each
-    // state the migration; if one stops matching, the statement was deleted or reworded and
-    // the gate just lost that much reach.
-    for home in [
-        "STABILITY.md",
-        "docs/records-and-eval.md",
-        "src/step.rs",
-        "src/graph/session.rs",
-    ] {
-        let native = home.replace('/', std::path::MAIN_SEPARATOR_STR);
-        assert!(
-            checked.contains(&native),
-            "{home} no longer contains any passage about the wire rename, so this gate no \
-             longer reads it. Either the statement was removed, in which case a reader with \
-             old records loses one of the four places that told them what those records \
-             carry, or it was reworded past every marker. Found: {checked:?}"
-        );
-    }
+    // A discovery gate that discovers nothing is a gate that passes. The rename happened
+    // before the first published version, so one home is enough: the stability policy. If it
+    // stops matching, the statement was deleted or reworded and the gate lost its reach.
+    assert!(
+        checked.contains("STABILITY.md"),
+        "STABILITY.md no longer contains any passage about the wire rename, so this gate no \
+         longer reads it. Either the statement was removed, in which case a reader with old \
+         records has nothing that tells them what those records carry, or it was reworded \
+         past every marker. Found: {checked:?}"
+    );
 
     assert!(
         silent.is_empty(),

@@ -1,127 +1,50 @@
-//! Context strategy: transcript budget management for long sessions.
+//! Ways to shorten a conversation that grows too long for the model.
 //!
-//! A long session accumulates transcript until it no longer fits a context window. A
-//! [`ContextStrategy`] compacts it under a budget. The trait hands a strategy the whole
-//! transcript mutably, so **what survives a pass is a property of each strategy, not of
-//! the trait**, pick the built-in whose preservation contract matches what your
-//! transcript is made of:
-//!
-//! - [`EvidenceCompactor`] touches ONLY fenced tool-result messages. The contract and
-//!   grounding (the first two messages), assistant turns and repair prompts are never
-//!   candidates, so trust-critical content cannot be compacted away and replaced by
-//!   attacker-influenced residue. On a transcript whose growth is chat turns it has
-//!   nothing it may touch.
-//! - [`TranscriptWindow`] drops WHOLE messages from the middle of a chat-shaped
-//!   transcript. The first two messages stay pinned and the newest `keep_recent` stay
-//!   verbatim, but everything between, fenced evidence and assistant turns alike, is
-//!   eligible to be dropped. It never rewrites a message in place: a message either
-//!   survives byte-identical or is removed whole, so a fence is never split open and an
-//!   assistant message is never altered into words the model did not say.
-//!
-//! Either way, a pass that cannot bring the transcript under its budget says so through
-//! [`CompactionReport::over_budget`] instead of returning a report indistinguishable
-//! from "nothing needed doing".
+//! [`EvidenceCompactor`] fits runs with many tools. It removes old tool results and touches
+//! nothing else. [`TranscriptWindow`] fits chats. It removes whole messages from the middle. If
+//! the conversation is still too long afterwards, the report says so.
 
 use crate::message::{Message, Role};
 
-/// What a compaction pass did.
+/// What was removed, and whether it was enough.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactionReport {
-    /// Net characters removed from the transcript (any marker left behind is already
-    /// deducted, because it still occupies the transcript).
-    ///
-    /// Characters, as the name says. It counted bytes until recently, the same
-    /// `String::len()` confusion as [`EvidenceCompactor::char_budget`], so an operator
-    /// reading this figure for a non-ASCII transcript was reading a number two to four times
-    /// larger than what was actually dropped.
+    /// How many characters were removed, less the note that took their place.
     pub chars_removed: usize,
-    /// Messages compacted away, content replaced by a marker, or dropped outright.
+    /// How many messages were removed or replaced by a note.
     pub messages_compacted: usize,
-    /// The transcript still exceeds the strategy's budget after this pass. `false` both
-    /// when it already fit and when the pass brought it under; `true` means nothing (or
-    /// not enough) was eligible, so the next model call carries an oversized transcript
-    /// the provider may refuse. Without this flag the two zero-work outcomes, "nothing
-    /// to do" and "over budget and unable to help", were byte-identical reports.
+    /// Whether the conversation is still longer than you wanted. The model may refuse it.
     pub over_budget: bool,
-    /// The strategy recognizes evidence by a fence prefix, and **that prefix appears
-    /// nowhere in this transcript**, so it compacted nothing not because there was
-    /// nothing to compact, but because it did not recognize any of it.
-    ///
-    /// This is the same distinction [`over_budget`](CompactionReport::over_budget) draws,
-    /// one level down. `over_budget` separates "nothing to do" from "could not help";
-    /// this separates "could not help because nothing was eligible", a real property of
-    /// the transcript, from "could not help because the strategy and the session were
-    /// configured with different fences", which is a wiring mistake and fixable. The two
-    /// were byte-identical reports, and the second is the one a consumer would want to
-    /// know about, because it means the compactor has been inert since the day it was
-    /// attached.
-    ///
-    /// Set by [`AgenticSession::compact_with`](crate::session::AgenticSession::compact_with),
-    /// which is the only place that holds both halves, the strategy's declared prefix and
-    /// the session's configured fence. A strategy cannot set it from the transcript alone:
-    /// "nothing here starts with my prefix" is also true of every run whose evidence has
-    /// not arrived yet.
-    ///
-    /// Always `false` for a strategy that does not work by fence prefix (see
-    /// [`ContextStrategy::evidence_prefix`]).
+    /// Whether the strategy found no tool results at all because it looks for other markers than
+    /// the session uses. Create it with [`EvidenceCompactor::for_fence`] to correct that.
     pub unrecognized_fence: bool,
 }
 
-/// A transcript compaction policy.
-///
-/// `compact` receives the whole transcript mutably: the trait cannot enforce what a
-/// strategy leaves intact, so preservation, of the contract, the grounding, assistant
-/// turns, fenced evidence, is a documented property of each implementation, never a
-/// trait guarantee. Implementations must state what they preserve: a consumer choosing
-/// a strategy is choosing a preservation contract.
+/// A way to shorten a conversation. Write your own if the two in this crate do not fit, and say
+/// what it never removes.
 pub trait ContextStrategy: Send + Sync {
-    /// Compact `transcript` in place (or do nothing when it already fits). Set
-    /// [`CompactionReport::over_budget`] when the transcript still exceeds the budget
-    /// afterwards, so a pass that could not help never reads as a pass that was not
-    /// needed.
+    /// Shortens the conversation if it is too long. Set [`CompactionReport::over_budget`] if it
+    /// still is.
     fn compact(&self, transcript: &mut Vec<Message>) -> CompactionReport;
 
-    /// The fence-opening prefix this strategy uses to recognize evidence, or `None` if it
-    /// does not work that way.
-    ///
-    /// A prefix-matching strategy and the session's `tool_result_fence` are two halves of
-    /// one setting, and nothing forced them to agree: a session given a custom fence and a
-    /// compactor left on the default recognizes **none** of its evidence and compacts
-    /// nothing, forever, reporting exactly what a transcript with no evidence in it
-    /// reports. Declaring the prefix here lets the pass notice, see
-    /// [`CompactionReport::unrecognized_fence`].
-    ///
-    /// `None` (the default) is correct for whole-message strategies like
-    /// [`TranscriptWindow`], which never inspects content.
+    /// Returns the start of the marker by which the strategy recognizes tool results. Return
+    /// `None`, the default, if it does not look at the content.
     fn evidence_prefix(&self) -> Option<&str> {
         None
     }
 }
 
-/// The evidence-first strategy: when the transcript exceeds `char_budget`, replace the
-/// OLDEST fenced tool-result messages with an explicit compaction marker, keeping the
-/// `keep_recent` newest evidence messages intact.
+/// Replaces the oldest tool results with a short note when the conversation is too long.
 ///
-/// **What this strategy preserves:** everything that is not fenced evidence, the
-/// contract, the grounding, assistant turns and repair prompts are never candidates, so
-/// a pass can never replace trust-critical content with attacker-influenced residue.
-/// The cost of that guarantee is reach: a transcript whose growth is chat turns rather
-/// than fenced tool results has nothing this strategy may touch, and an over-budget
-/// pass reports [`CompactionReport::over_budget`] instead of helping, reach for
-/// [`TranscriptWindow`] on that shape.
+/// Instructions, the question and the replies of the model are never removed. If there are no
+/// tool results, it can do nothing. Use [`TranscriptWindow`] for a chat.
 #[derive(Debug, Clone)]
 pub struct EvidenceCompactor {
-    /// The transcript character budget.
-    ///
-    /// Characters, not bytes, as the name says, and it was bytes until recently, because
-    /// `String::len()` is a byte count. On an ASCII transcript the two agree, which is why it
-    /// survived; on a Cyrillic one it is 2x, on CJK or emoji 3-4x. A run analysing
-    /// non-English logs, a SOC engine reading what it was pointed at, compacted three times
-    /// earlier than it was configured to and threw away evidence it had been told to keep.
+    /// How many characters the conversation may have. Default: 60,000.
     pub char_budget: usize,
-    /// How many of the newest evidence messages to always keep verbatim.
+    /// How many of the newest tool results always stay. Default: 2.
     pub keep_recent: usize,
-    /// The fence-opening prefix that identifies an evidence message.
+    /// The start of the marker by which a tool result is recognized.
     pub evidence_prefix: String,
 }
 
@@ -137,11 +60,8 @@ impl Default for EvidenceCompactor {
 }
 
 impl EvidenceCompactor {
-    /// A compactor whose `evidence_prefix` is taken from `fence.open`. Use this whenever
-    /// your session's `tool_result_fence` differs from the [`SessionConfig`](crate::session::SessionConfig)
-    /// default, otherwise the compactor would look for the default `"<<TOOL-RESULT"` prefix,
-    /// fail to recognize your fenced evidence, and silently compact nothing. Keeps the
-    /// default budget and `keep_recent` (override the fields afterward with `..`).
+    /// Creates one for your own markers. Use it whenever you change the fence of the tool
+    /// results.
     #[must_use]
     pub fn for_fence(fence: &crate::content::Fence) -> Self {
         Self {
@@ -150,14 +70,14 @@ impl EvidenceCompactor {
         }
     }
 
-    /// Replace the transcript character budget.
+    /// Sets how many characters the conversation may have.
     #[must_use]
     pub fn with_char_budget(mut self, chars: usize) -> Self {
         self.char_budget = chars;
         self
     }
 
-    /// Replace how many of the newest evidence messages are always kept verbatim.
+    /// Sets how many of the newest tool results always stay.
     #[must_use]
     pub fn with_keep_recent(mut self, messages: usize) -> Self {
         self.keep_recent = messages;
@@ -222,22 +142,11 @@ impl ContextStrategy for EvidenceCompactor {
     }
 }
 
-/// The chat-shaped strategy: when the transcript exceeds `char_budget`, WHOLE messages
-/// are dropped from the middle, oldest first, and only as many as it takes to fit,
-/// with one framework-authored marker replacing the dropped run so the model is told
-/// the conversation was elided rather than silently spliced.
+/// Removes whole messages from the middle when the conversation is too long, the oldest first,
+/// and puts a note in their place.
 ///
-/// **What this strategy preserves:** the first two messages (the contract and the
-/// grounding) are pinned, and the newest `keep_recent` messages are kept verbatim. The
-/// middle is eligible REGARDLESS of role, unlike [`EvidenceCompactor`], assistant
-/// turns and fenced evidence can be dropped, but no message is ever rewritten in
-/// place: a message either survives byte-identical or is removed whole, so a fence is
-/// never split open and an assistant message is never altered into words the model did
-/// not say. Choose it for conversational transcripts whose growth is chat turns; keep
-/// [`EvidenceCompactor`] for investigation transcripts whose growth is fenced tool
-/// results and whose assistant turns must survive every pass.
-///
-/// # Examples
+/// The first two messages and the newest ones always stay. Messages are never changed, only
+/// removed.
 ///
 /// ```
 /// use polarstrike_agentic::context::{ContextStrategy, TranscriptWindow};
@@ -258,15 +167,15 @@ impl ContextStrategy for EvidenceCompactor {
 /// let report = window.compact(&mut transcript);
 ///
 /// assert!(report.messages_compacted > 0 && !report.over_budget);
-/// // The contract, the grounding and the newest turns survive byte for byte.
+/// // The instructions, the first question and the newest messages are unchanged.
 /// assert_eq!(transcript[0].content, "You are a support assistant.");
 /// assert!(transcript[transcript.len() - 1].content.starts_with("answer 9:"));
 /// ```
 #[derive(Debug, Clone)]
 pub struct TranscriptWindow {
-    /// The transcript character budget.
+    /// How many characters the conversation may have. Default: 60,000.
     pub char_budget: usize,
-    /// How many of the newest messages (of any role) to always keep verbatim.
+    /// How many of the newest messages always stay. Default: 8.
     pub keep_recent: usize,
 }
 
@@ -282,14 +191,14 @@ impl Default for TranscriptWindow {
 }
 
 impl TranscriptWindow {
-    /// Replace the transcript character budget.
+    /// Sets how many characters the conversation may have.
     #[must_use]
     pub fn with_char_budget(mut self, chars: usize) -> Self {
         self.char_budget = chars;
         self
     }
 
-    /// Replace how many of the newest messages are always kept verbatim.
+    /// Sets how many of the newest messages always stay.
     #[must_use]
     pub fn with_keep_recent(mut self, messages: usize) -> Self {
         self.keep_recent = messages;
@@ -714,7 +623,7 @@ mod tests {
 
     #[test]
     fn a_compactor_under_pressure_still_touches_only_fenced_evidence() {
-        // Defence 15 of the sixteen `docs/security-model.md` lists: the compactor may compact
+        // Defence 15 of the sixteen `docs/security/security-model.md` lists: the compactor may compact
         // fenced evidence and nothing else - never the contract, never grounding, never the
         // assistant's own turns.
         //

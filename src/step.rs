@@ -1,28 +1,14 @@
-//! Durable step records: the audit trail an autonomous run leaves behind.
-//!
-//! A run that cannot be attributed cannot be compared, and a run that cannot be compared
-//! cannot be improved, so a [`StepRecord`] carries not just *what happened* but *what
-//! produced it*: the [`Attribution`] of the model and provider that actually served the
-//! round, and the [`prompt_version`](StepRecord::prompt_version) the session ran under.
-//!
-//! "Actually served" is the load-bearing word. A configured model and an executed model are
-//! different facts, and a fallback chain makes them differ silently, which is why the
-//! attribution travels with the reply from the adapter rather than being copied from
-//! configuration.
+//! What the record of a run contains: the steps, who answered, and what was used.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Which model actually produced a reply, and through which provider adapter.
+/// The model that answered, and the provider it came from.
 ///
-/// Recorded from what the transport reports, never from what was configured: a fallback
-/// chain, a gateway that silently remaps a deprecated model id, or a load-balanced pool can
-/// all serve a round with something other than the requested model. The run record is the
-/// oracle for "what ran"; a settings screen is not.
-///
-/// # Examples
+/// Both are what the provider reported. They can differ from what you asked for, for example
+/// when a fallback took over.
 ///
 /// ```
 /// use polarstrike_agentic::step::Attribution;
@@ -32,15 +18,14 @@ use serde_json::Value;
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attribution {
-    /// The model id that actually served the reply, as the endpoint reported it (falling
-    /// back to the requested id when the endpoint reports none).
+    /// The name of the model.
     pub model: String,
-    /// The provider adapter that served it, `Provider::id` (client ring).
+    /// The name of the provider.
     pub provider: String,
 }
 
 impl Attribution {
-    /// An attribution for `model` served by `provider`.
+    /// Creates one from a model and a provider.
     pub fn new(model: impl Into<String>, provider: impl Into<String>) -> Self {
         Self {
             model: model.into(),
@@ -55,123 +40,67 @@ impl std::fmt::Display for Attribution {
     }
 }
 
-/// What kind of step a record describes.
-///
-/// `#[non_exhaustive]` because the audit taxonomy is grow-prone: kinds are added as the
-/// kernel learns to record new facts (attribution changes and output-scanner hits already
-/// arrived as `Note` refinement candidates), so consumer `match`es carry a wildcard arm
-/// rather than breaking on each addition. Serde still rejects an unknown kind loudly,
-/// leniency here is about matching, never about accepting records this version cannot name.
+/// What a step is about. New kinds can be added, so end a `match` with `_`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StepKind {
-    /// A tool invocation with its input and (bounded) evidence.
+    /// A tool ran, or was refused.
     Invoke,
-    /// The finishing action with the validated outcome payload.
+    /// The model concluded.
     Finish,
-    /// A framework note: an output-scanner hit, a change of serving model, an abandoned
-    /// turn, or a stop.
+    /// Something worth knowing, such as a limit that was reached, another model that took over,
+    /// or a suspicious phrase.
     ///
-    /// **Not** a repair or a budget nudge, despite what this line said until it was
-    /// checked. Both of those push a `Message::user` into the transcript and emit no step
-    /// at all, so the absence of a `Note` is not evidence that a run needed neither, the
-    /// trail is silent about them either way. If you need repairs in your audit record,
-    /// count them from [`Usage`] or drive the session by hand.
+    /// Requests to repair a reply are not in the record.
     Note,
 }
 
-/// One recorded step. Emitted by the session as it advances; the driver persists them
-/// (database, log, anywhere), the kernel never does IO.
+/// One step in the record of a run.
 ///
-/// The record has grown three times since it shipped (`attribution`, then
-/// `prompt_version`, then run identity and a timestamp, all under `#[serde(default)]` so
-/// persisted rows survive) and will grow again. Two
-/// construction styles are supported on purpose: [`StepRecord::new`] plus `with_*` for
-/// fixtures and replay harnesses that want immunity to that growth, and the full struct
-/// literal, the fields stay `pub` and the struct exhaustive, for persistence layers
-/// that *want* a compile error the day the audit schema gains a field they do not store.
+/// Use [`run_id`](Self::run_id), [`scope`](Self::scope) and [`seq`](Self::seq) together to
+/// identify a step, because [`seq`](Self::seq) starts at 1 in every session. New fields can be
+/// added. They are optional, so stored steps stay readable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepRecord {
-    /// Monotonic sequence within the session, starting at 1.
+    /// The number of the step, starting at 1.
     pub seq: u32,
-    /// The step kind.
+    /// What the step is about.
     pub kind: StepKind,
-    /// The tool name on [`StepKind::Invoke`] steps (`None` otherwise), so consumers can
-    /// map their own step taxonomies without parsing titles.
+    /// The tool, if it is about one.
     pub tool: Option<String>,
-    /// Short human-readable title (e.g. `Tool: rule_history`).
+    /// A short title, such as `Tool: order_status`.
     pub title: String,
-    /// The action input, when there was one.
+    /// What the tool received.
     pub input: Option<Value>,
-    /// The (bounded) evidence or outcome payload, when there was one.
+    /// What came back, shortened to the size you allowed.
     pub evidence: Option<Value>,
-    /// A one-line note on what the step established.
+    /// A sentence about the step.
     pub note: Option<String>,
-    /// Where the step came from (e.g. `model`, `model+tool`, `framework`).
+    /// Who the step comes from: `model`, `model+tool`, `framework`, or `driver` for a note of
+    /// your own code.
     pub source: String,
-    /// How long the step took, when the driver reported it.
+    /// How long it took.
     pub duration: Option<Duration>,
-    /// The model and provider in force when this step was emitted, when the driver
-    /// reported one. `None` for steps emitted before the first model reply.
+    /// The model that answered last. It is empty before the first reply.
     #[serde(default)]
     pub attribution: Option<Attribution>,
-    /// The prompt version the session ran under
-    /// ([`SessionConfig::prompt_version`](crate::session::SessionConfig::prompt_version)).
-    /// Denormalized onto every step on purpose: a persisted step row that carries its own
-    /// prompt version is what makes a behavioral regression bisectable without a join.
+    /// The version of your prompt.
     #[serde(default)]
     pub prompt_version: Option<String>,
-    /// Which run emitted this step, `Caller::run_id`,
-    /// stamped by the driver.
-    ///
-    /// [`seq`](StepRecord::seq) is monotonic *within one session* and restarts at 1, so
-    /// two runs sharing a recorder interleave records carrying the same numbers. Without a
-    /// run id the resulting trail cannot be separated back into the runs that produced it,
-    /// which is the difference between an audit trail and a pile of lines.
-    ///
-    /// `None` when the step was emitted outside a driver that stamps it, a session driven
-    /// by hand, or a fixture. Optional rather than required because the kernel that emits
-    /// records has no authority object: identity belongs to the driver, and pretending
-    /// otherwise would put a `Caller` into the sans-IO core.
+    /// The id of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// The realm the run acted for, when scoped
-    /// (`Caller::realm`).
-    ///
-    /// **Serializes as `realm`.** It briefly did not: the `tenant` -> `realm` rename kept
-    /// `#[serde(rename = "tenant")]` so that already-written trails would keep loading. That
-    /// reasoning holds once a version is published and stops holding before it is, the crate
-    /// has never been released, so the only thing the old wire name protected was a
-    /// compatibility that had no one on the other side of it, at the cost of a field whose
-    /// Rust name and JSON key disagree forever. Changed while it is free. Pinned by
-    /// `tests/wire_compatibility.rs`; see `STABILITY.md` section 2 for the migration note.
+    /// The customer or workspace of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realm: Option<String>,
-    /// The principal the run acted as, when known
-    /// (`Caller::principal`).
+    /// The person or service the run acted for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
-    /// When the step was persisted: milliseconds since the Unix epoch.
-    ///
-    /// [`duration`](StepRecord::duration) says how long a step *took*; nothing said when it
-    /// happened, so records could not be ordered across runs or correlated with anything
-    /// outside the crate. Stamped by the driver because the sans-IO kernel has no clock.
+    /// When the step was stored, in milliseconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at_ms: Option<u64>,
-    /// Which delegated child loop wrote this step, `None` for the run's own loop, otherwise
-    /// the name of the `DelegateTool` that drove it.
-    ///
-    /// **`seq` is unique per session, not per run**, and a delegate drives a session of its
-    /// own under the *parent's* caller. So a recorder shared between a run and the delegate
-    /// it calls, which is the natural reading of
-    /// `DelegateTool::with_recorder`, “persist the
-    /// child's step records too”, took a `seq` 1 from each with the same `run_id` on both.
-    /// The identity fields removed exactly this ambiguity between two runs; it survived
-    /// inside one run across two loops.
-    ///
-    /// The joinable key is `(run_id, scope, seq)`, the same shape
-    /// `NodeRecord::scope` uses for nested graphs.
+    /// The name of the specialist that wrote the step. It is empty for the run itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
@@ -201,12 +130,8 @@ pub(crate) fn unix_millis() -> Option<u64> {
 }
 
 impl StepRecord {
-    /// Stamp the run's identity and the wall-clock time onto this record.
-    ///
-    /// Called by the driver on the way to the `Recorder`,
-    /// because identity and time are driver facts: the sans-IO kernel holds no `Caller`
-    /// and has no clock. Any argument that is `None` leaves that field unset rather than
-    /// writing a placeholder, an unattributed record should read as unattributed.
+    /// Adds who the run acted for and when. `Runner` does this. Do it yourself if you drive a
+    /// session by hand.
     #[must_use]
     pub fn stamped(
         mut self,
@@ -225,20 +150,17 @@ impl StepRecord {
     /// Mark which delegated child loop wrote this step. Framework-managed: a
     /// `DelegateTool` sets it on the run it drives.
     ///
-    /// Gated on `client` because the only thing that stamps a step is the runner, as it
-    /// persists each transition, and the runner is gated the same way. Without the gate this is dead code in a
-    /// `--no-default-features` build, which the crate's own clippy gate treats as an error,
-    /// and rightly: a `pub(crate)` method nothing can call is either a mistake or a leftover.
+    /// Gated on `client` because the only thing that stamps a step is the runner, as it persists
+    /// each transition, and the runner is gated the same way. Without the gate this is dead code in
+    /// a `--no-default-features` build, which the crate's own clippy gate treats as an error, and
+    /// rightly: a `pub(crate)` method nothing can call is either a mistake or a leftover.
     #[cfg(feature = "client")]
     pub(crate) fn within(mut self, scope: Option<&str>) -> Self {
         self.scope = scope.map(str::to_string);
         self
     }
 
-    /// A record with the three facts every step has, its sequence number, kind and
-    /// title, and everything optional unset. `source` starts empty (meaning
-    /// unattributed) rather than guessing an origin a fixture never stated; set it with
-    /// [`with_source`](StepRecord::with_source).
+    /// Creates a step, for example for a test. Everything else is empty.
     #[must_use]
     pub fn new(seq: u32, kind: StepKind, title: impl Into<String>) -> Self {
         Self {
@@ -261,56 +183,56 @@ impl StepRecord {
         }
     }
 
-    /// Name the tool this step invoked.
+    /// Adds the name of the tool.
     #[must_use]
     pub fn with_tool(mut self, tool: impl Into<String>) -> Self {
         self.tool = Some(tool.into());
         self
     }
 
-    /// Attach the action input.
+    /// Adds what the tool received.
     #[must_use]
     pub fn with_input(mut self, input: Value) -> Self {
         self.input = Some(input);
         self
     }
 
-    /// Attach the (bounded) evidence or outcome payload.
+    /// Adds what came back.
     #[must_use]
     pub fn with_evidence(mut self, evidence: Value) -> Self {
         self.evidence = Some(evidence);
         self
     }
 
-    /// Attach the one-line note on what the step established.
+    /// Adds a sentence about the step.
     #[must_use]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
         self
     }
 
-    /// State where the step came from (e.g. `model`, `model+tool`, `framework`).
+    /// Adds who the step comes from.
     #[must_use]
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = source.into();
         self
     }
 
-    /// Record how long the step took.
+    /// Adds how long it took.
     #[must_use]
     pub fn with_duration(mut self, duration: Duration) -> Self {
         self.duration = Some(duration);
         self
     }
 
-    /// Record the model and provider in force when the step was emitted.
+    /// Adds the model that answered.
     #[must_use]
     pub fn with_attribution(mut self, attribution: Attribution) -> Self {
         self.attribution = Some(attribution);
         self
     }
 
-    /// Record the prompt version the session ran under.
+    /// Adds the version of the prompt.
     #[must_use]
     pub fn with_prompt_version(mut self, version: impl Into<String>) -> Self {
         self.prompt_version = Some(version.into());
@@ -318,9 +240,7 @@ impl StepRecord {
     }
 }
 
-/// Token, cost and effort accounting across a session.
-///
-/// # Examples
+/// What a run used: tokens, calls, time and cost.
 ///
 /// ```
 /// use polarstrike_agentic::step::Usage;
@@ -334,73 +254,43 @@ impl StepRecord {
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
-    /// Prompt tokens across all model calls (as reported by the provider).
+    /// The tokens sent.
     pub prompt_tokens: u64,
-    /// Completion tokens across all model calls.
+    /// The tokens received.
     pub completion_tokens: u64,
-    /// Model calls made **by this session's own loop**.
-    ///
-    /// Not a count of every model call the run caused: a tool that drives a child session
-    /// reports its spend through [`merge_spend`](Usage::merge_spend), which folds the bill
-    /// and leaves this alone. Ceilings on this field mean "how many times may this loop go
-    /// round", which is a different question from what the run cost.
+    /// How many times the model was called.
     pub model_rounds: u32,
-    /// Tool invocations made.
+    /// How many tool calls there were.
     pub tool_invocations: u32,
-    /// Milliseconds spent awaiting the model, summed across all rounds.
-    /// (`serde(default)` keeps checkpoints from before this field deserializing.)
+    /// How long the model worked, in milliseconds.
     #[serde(default)]
     pub model_time_ms: u64,
-    /// Latency of the FIRST model round (ms), the closest honest "time to first
-    /// response" for non-streaming providers. 0 until the first round lands.
+    /// How long the first call of the model took, in milliseconds.
     #[serde(default)]
     pub first_response_ms: u64,
-    /// Milliseconds spent executing tools, summed across all invocations.
+    /// How long the tools worked, in milliseconds. If several ran at the same time, their times
+    /// are added.
     #[serde(default)]
     pub tool_time_ms: u64,
-    /// Accrued spend in micro-currency, from
-    /// [`Bounds::pricing`](crate::bounds::Bounds::pricing). Zero when pricing is
-    /// undeclared, cost telemetry is only as real as the rates it was given.
+    /// The cost in millionths of your currency. It is 0 if you set no prices.
     #[serde(default)]
     pub cost_micros: u64,
-    /// Tokens attributable to rounds answered from a
-    /// `ResponseCache` (client ring), the original call's
-    /// counts, reported for visibility and **excluded** from
-    /// [`prompt_tokens`](Usage::prompt_tokens), [`completion_tokens`](Usage::completion_tokens)
-    /// and [`cost_micros`](Usage::cost_micros).
-    ///
-    /// Kept separate because those three are gated against hard ceilings: charging a cache
-    /// hit would make a cached run exhaust its budget sooner than an uncached one.
+    /// Tokens of replies that came from your own cache. Nothing was paid for them, so they are
+    /// not in any other number here.
     #[serde(default)]
     pub cached_tokens: u64,
-    /// Prompt tokens the **provider** served from its own prompt cache, summed across
-    /// rounds.
-    ///
-    /// Not to be confused with [`cached_tokens`](Usage::cached_tokens), which is the
-    /// opposite case in every respect that matters. A response-cache hit means the call
-    /// never happened and nothing was billed, so it is excluded from spend. A prompt-cache
-    /// read means the call *did* happen and was billed, at a discount, but billed. It is
-    /// therefore counted in [`total_tokens`](Usage::total_tokens) and gated like any other
-    /// spend; exempting it would let a long cached run walk straight through the ceiling
-    /// it was given.
-    ///
-    /// Providers report these *alongside* their ordinary prompt count rather than inside
-    /// it, which is why this is a separate field and not a subset of
-    /// [`prompt_tokens`](Usage::prompt_tokens).
+    /// Sent tokens that the provider read from its cache. They cost something and count against
+    /// the limits.
     #[serde(default)]
     pub cache_read_tokens: u64,
-    /// Prompt tokens the provider **wrote into** its prompt cache, summed across rounds.
-    /// Billed, usually at a premium, and gated, see
-    /// [`cache_read_tokens`](Usage::cache_read_tokens).
+    /// Sent tokens that the provider stored in its cache. They cost something and count against
+    /// the limits.
     #[serde(default)]
     pub cache_write_tokens: u64,
 }
 
 impl Usage {
-    /// A usage with nothing spent, `Default` in a `const` context.
-    ///
-    /// `Usage::default()` is not `const`, so a `const fn` constructor that wants an empty
-    /// one (like [`ToolOutcome::new`](crate::session::ToolOutcome::new)) cannot call it.
+    /// Nothing used, as a constant.
     pub const ZERO: Self = Self {
         prompt_tokens: 0,
         completion_tokens: 0,
@@ -415,22 +305,10 @@ impl Usage {
         cache_write_tokens: 0,
     };
 
-    /// Fold another run's **spend** into this one, saturating: tokens, cache traffic, cost,
-    /// and the time spent earning them.
+    /// Adds the tokens, the time and the cost of another run.
     ///
-    /// For work a run caused but did not do in its own loop, a
-    /// `DelegateTool` driving a child session is the
-    /// case this exists for. That child's tokens are on the same invoice, and before this
-    /// they reached no ceiling at all: a parent with a 250k-token budget that delegated five
-    /// times could spend 1.25M and report almost none of it.
-    ///
-    /// **[`model_rounds`](Usage::model_rounds) and
-    /// [`tool_invocations`](Usage::tool_invocations) are deliberately NOT merged.** Those two
-    /// count the shape of *this* loop, and their ceilings mean "how many times may this
-    /// session go round", folding a child's rounds in would stop a parent early for work it
-    /// did in one turn, which is not what the consumer configured. The bill is shared; the
-    /// loop shape is not. `Bounds` already draws that line, calling `max_total_tokens` "the
-    /// ceiling that bounds the *bill* rather than the *shape*".
+    /// The numbers of model and tool calls are not added, because their limits apply to each run
+    /// alone.
     pub const fn merge_spend(&mut self, other: &Self) {
         self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
         self.completion_tokens = self
@@ -448,23 +326,7 @@ impl Usage {
         self.tool_time_ms = self.tool_time_ms.saturating_add(other.tool_time_ms);
     }
 
-    /// What was spent between `earlier` and `self`, this usage minus that one, field by
-    /// field, saturating.
-    ///
-    /// For anything that consumes usage incrementally and must not charge the same tokens
-    /// twice: a `SpendLedger` is handed this rather than a
-    /// cumulative total precisely so it needs no per-run state of its own.
-    ///
-    /// **Saturating, and that is not defensive padding.** `Usage` is restored from
-    /// checkpoints and summed across nodes, so `earlier` can legitimately exceed `self`
-    /// after a resume from a checkpoint written later than the mark. Wrapping there would
-    /// produce a near-`u64::MAX` delta and a spend ledger would refuse every subsequent run
-    /// for that realm. A saturating zero says "nothing new since the mark", which is both
-    /// true and safe.
-    ///
-    /// [`first_response_ms`](Usage::first_response_ms) is **not** differenced. It is a
-    /// latency reading of one round, not a running total, so subtracting two of them would
-    /// produce a number with no meaning. It is carried through as `self`'s value.
+    /// Returns the difference to an earlier value. A result below zero becomes zero.
     #[must_use]
     pub const fn since(&self, earlier: &Self) -> Self {
         Self {
@@ -490,9 +352,7 @@ impl Usage {
         }
     }
 
-    /// Total tokens actually spent this run, saturating: prompt + completion + both kinds
-    /// of prompt-cache traffic. Excludes [`cached_tokens`](Usage::cached_tokens) alone.
-    /// This is the figure the spend ceilings gate.
+    /// Returns all tokens that were paid for. The limit on tokens uses this number.
     #[must_use]
     pub const fn total_tokens(&self) -> u64 {
         self.prompt_tokens
@@ -501,21 +361,16 @@ impl Usage {
             .saturating_add(self.cache_write_tokens)
     }
 
-    /// Every token the run's transcript consumed, spent or served from cache. The figure
-    /// for capacity planning, as against [`total_tokens`](Usage::total_tokens), which is
-    /// the figure for billing.
+    /// Returns all tokens, including those from your own cache.
     #[must_use]
     pub const fn observed_tokens(&self) -> u64 {
         self.total_tokens().saturating_add(self.cached_tokens)
     }
 
-    /// What fraction of this run's prompt traffic the provider served from its cache, as
-    /// a percentage, 0 when there was no prompt traffic at all.
+    /// Returns how much of the sent text the provider read from its cache, in percent.
     ///
-    /// The number to watch when tuning where cache breakpoints sit: a loop that re-reads
-    /// a large stable prefix every round should climb toward 100, and a figure that stays
-    /// near zero across a long run means the prefix is not stable and the writes are
-    /// being paid for nothing.
+    /// If it stays near 0 in a long run, the beginning of your prompt changes with every call,
+    /// and you pay for storing it without a benefit.
     #[must_use]
     pub const fn cache_hit_percent(&self) -> u64 {
         // In `u128`, and not because the inputs are large. Saturating `u64` arithmetic is the

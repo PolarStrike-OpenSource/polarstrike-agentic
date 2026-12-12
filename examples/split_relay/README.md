@@ -148,8 +148,9 @@ enforcement, and it would fire only if the session asked for a tool it was never
 - [`pause_and_resume`](../pause_and_resume/README.md), the same hand-driven seam with more
   weight on it: a real tool dispatched locally via `registry.dispatch(&tool, &input, &caller)`,
   and a checkpoint taken between two turns.
-- [`docs/sessions.md`](../../docs/sessions.md), the `Turn` state diagram, the `feed_*`
-  contract, and every bound the session checks between turns.
+- [Run inference somewhere else](../../docs/running/split-execution.md) and
+  [Drive the loop yourself](../../docs/running/drive-the-loop.md), what each side holds and what each
+  turn asks of you.
 
 ---
 

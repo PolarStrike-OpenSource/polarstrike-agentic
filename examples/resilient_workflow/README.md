@@ -168,8 +168,8 @@ state as this example does.
 - [`resilient_provider`](../resilient_provider), the same decorator shape one layer down, over
   the transport rather than the workflow; the two share `backoff_delay` so the curves cannot
   drift.
-- [`docs/workflows.md`](../../docs/workflows.md), the graph runtime: super-steps, reducers,
-  fan-out, and where the audit trail comes from.
+- [Handle failures in a workflow](../../docs/workflows/handle-failures.md), retries and
+  fallbacks in prose, and how to find them in the record.
 
 ---
 

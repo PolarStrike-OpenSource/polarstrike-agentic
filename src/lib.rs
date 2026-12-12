@@ -1,36 +1,23 @@
-//! # polarstrike-agentic
+//! Runs language models with tools, safely.
 //!
-//! A security-first agentic AI framework for Rust.
+//! A model can look things up, call the functions you give it and return a result of your own
+//! type. Everything it writes is checked before anything happens, every run has limits, and
+//! every step is recorded.
 //!
-//! The kernel is **sans-IO**: an [`AgenticSession`](session::AgenticSession) is a pure,
-//! resumable state machine that tells its driver what to do next, call the model, run a
-//! tool, or stop, and the driver owns every network call. That one decision buys:
+//! | You want to | Start with |
+//! | --- | --- |
+//! | Ask a question, with or without tools | `AgenticBuilder` |
+//! | Give the model a function | `TypedTool`, or `Tool` for your own type |
+//! | Turn a text into a value of your type | `Extractor` |
+//! | Connect several steps | `Graph` |
+//! | Move each step forward yourself | [`AgenticSession`](crate::session::AgenticSession) |
 //!
-//! - **Testability**, the full reasoning loop runs in unit tests with scripted replies.
-//! - **Split execution**, inference can run on a remote worker (e.g. an air-gapped GPU
-//!   node) while the authority that owns prompts, tools, validation, and disposition
-//!   stays central: the session *is* the relay protocol.
-//! - **Resumability**, session state is data, not a call stack: a
-//!   [`SessionCheckpoint`](session::SessionCheckpoint) serializes it, budgets included.
+//! Import what you need with `use polarstrike_agentic::prelude::*;`.
 //!
-//! Design pillars, in priority order:
+//! # Example
 //!
-//! 1. **Evidence is untrusted.** Content carries a [`Provenance`](content::Provenance)
-//!    tier; untrusted material is fenced before it enters a prompt, and model output can
-//!    only ever *request* an allow-listed action, free text never drives the loop.
-//! 2. **Bounded by construction.** Every session runs under [`Bounds`](bounds::Bounds)
-//!    (model rounds, tool invocations, repair strikes, wall clock, step cap, result bytes,
-//!    reply bytes, and cumulative tokens and cost). Exhaustion is an honest
-//!    [`StopReason`](bounds::StopReason), a fabricated conclusion is unrepresentable.
-//! 3. **Every step is a record.** The session emits [`StepRecord`](step::StepRecord)s,
-//!    the durable audit trail that makes an autonomous run reviewable after the fact.
-//! 4. **Schema-validated outcomes.** A [`FinishSpec`](protocol::FinishSpec) defines what
-//!    a valid conclusion *is*; anything else is a protocol violation with bounded repair.
-//!
-//! # Quick start (the kernel, fully offline)
-//!
-//! The whole reasoning loop runs without any network, here a "model reply" is a
-//! scripted string, which is exactly how the loop is unit-tested and relayed:
+//! This run needs no network, because the program plays the part of the model. Tests work the
+//! same way.
 //!
 //! ```
 //! use polarstrike_agentic::prelude::*;
@@ -83,44 +70,15 @@
 //! # }
 //! ```
 //!
-// The paragraph below names client-ring items. Under `--no-default-features` those modules do
-// not exist, so intra-doc links to them dangle and `RUSTDOCFLAGS=-D warnings` fails the
-// kernel-only docs build, a configuration this crate explicitly supports and its gate builds. The
-// text is therefore written twice: linked where the targets exist, plain where they do not.
-// Prose that mentions a gated item must be gated the same way the item is.
-#![cfg_attr(
-    feature = "client",
-    doc = "With the default `client` feature, [`runner::Runner`] drives this same loop against a"
-)]
-#![cfg_attr(
-    feature = "client",
-    doc = "real [`provider::Provider`] and [`tool::ToolRegistry`], see `examples/minimal_loop/main.rs`."
-)]
-#![cfg_attr(
-    feature = "client",
-    doc = "Two things it requires and does not default: a [`tool::Caller`] (whose authority the"
-)]
-#![cfg_attr(
-    feature = "client",
-    doc = "run carries) and a [`record::Recorder`] (where the trail goes), bundled as a"
-)]
-#![cfg_attr(feature = "client", doc = "[`runner::RunContext`].")]
-#![cfg_attr(
-    not(feature = "client"),
-    doc = "With the `client` feature (on by default) a `Runner` drives this same loop against a"
-)]
-#![cfg_attr(
-    not(feature = "client"),
-    doc = "real `Provider` and `ToolRegistry`, see `examples/minimal_loop/main.rs`. Two things it"
-)]
-#![cfg_attr(
-    not(feature = "client"),
-    doc = "requires and does not default: a `Caller` (whose authority the run carries) and a"
-)]
-#![cfg_attr(
-    not(feature = "client"),
-    doc = "`Recorder` (where the trail goes), bundled as a `RunContext`."
-)]
+//! # Features
+//!
+//! The parts that call models and run tools need the feature `client`, which is on by default.
+//! Without it you get [`AgenticSession`](crate::session::AgenticSession) and the types around
+//! it, with no async runtime and no HTTP client. `mcp` adds tools from MCP servers, `schema`
+//! derives the schema of a tool from your type, and `tracing` adds spans.
+//!
+//! Guides for every topic are in the
+//! [documentation](https://github.com/PolarStrike-OpenSource/polarstrike-agentic/tree/main/docs).
 #![deny(missing_docs)]
 // The three ways a doc link can be wrong, all denied for the same reason `missing_docs` is:
 // the rustdoc IS the reference for this crate, and a link that goes nowhere is discovered by
@@ -148,7 +106,7 @@
 #![deny(rustdoc::redundant_explicit_links)]
 #![forbid(unsafe_code)]
 #![warn(clippy::missing_errors_doc, clippy::missing_panics_doc)]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod bounds;
 pub mod content;
@@ -200,7 +158,7 @@ pub mod tool;
 #[cfg(all(test, feature = "tracing"))]
 mod warning_capture;
 
-/// The convenient single-import surface: `use polarstrike_agentic::prelude::*;`.
+/// Everything most programs need, with one import: `use polarstrike_agentic::prelude::*;`.
 pub mod prelude {
     pub use crate::bounds::{Bounds, Pricing, PricingTable, StopReason};
     pub use crate::content::{

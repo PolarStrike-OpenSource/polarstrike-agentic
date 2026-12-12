@@ -14,6 +14,28 @@ format claim that quietly did not hold is the same defect as any other unchecked
 
 Nothing yet.
 
+## [1.0.1], 2026-12-12
+
+No change to the API, to stored data or to what a run does.
+
+### Changed
+
+- **The documentation is new.** `docs/` now holds one complete set of guides, from the first
+  run to production, with a page for each task, and a generated API reference. The old
+  chapters are gone, and everything they taught has a place in the new pages.
+- **Every public item is explained again, in plain words.** docs.rs, your editor and
+  `docs/reference/api/` show the same text. `scripts/api-reference.py` writes those pages from
+  the source, and `--check` fails if they differ.
+
+### Added
+
+- `scripts/check-links.py` checks every relative link and heading in the documentation.
+
+### Fixed
+
+- The documentation builds on docs.rs again. It failed there because the crate asked for a
+  rustdoc feature that the current nightly no longer has.
+
 ## [1.0.0], 2026-12-05
 
 Initial public release.

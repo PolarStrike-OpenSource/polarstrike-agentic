@@ -1,12 +1,7 @@
-//! Typed tool inputs: compile-checked handlers instead of hand-rolled `Value` plumbing.
+//! Tools whose input is a type of your own.
 //!
-//! A [`TypedTool`] deserializes the model-supplied input into your own `Deserialize`
-//! struct before your handler ever runs, malformed shapes become actionable errors fed
-//! back to the model, and your handler works with real types. The input's JSON Schema is
-//! supplied explicitly (and served to native tool-calling transports via
-//! [`Tool::parameters`]), or derived from the type itself via `TypedTool::derived` under
-//! the `schema` feature. (A plain code span, not a link: `derived` exists only when that
-//! feature is on, and linking it would warn in the default build every consumer gets.)
+//! The input of the model is read into your type before your function runs. If it does not fit,
+//! the model gets an error that says what is wrong.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,14 +16,10 @@ use crate::tool::{Idempotency, Invocation, Safety, Tool, ToolContext, ToolError}
 
 type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send>>;
 
-/// A tool whose input is a typed struct: the framework validates and deserializes before
-/// the handler runs.
+/// A tool made from a function and a type for its input.
 ///
-/// The handler always receives the [`Invocation`] alongside the typed input, so tenancy,
-/// principal and the idempotency key are in scope without a second constructor, read
-/// tenancy from there, never from `I`, because `I` came from the model.
-///
-/// # Examples
+/// The function receives the input and an [`Invocation`]. Read the customer and the permissions
+/// from the second one, because the first was written by the model.
 ///
 /// ```
 /// use polarstrike_agentic::tool::ToolRegistry;
@@ -54,8 +45,8 @@ type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send>>
 ///         Ok(json!({ "order": input.order_id, "refunded_cents": input.cents }))
 ///     },
 /// )
-/// // It moves money: denied unless the registry opts into effects, run at most once per run,
-/// // and only for a caller that holds the permission.
+/// // It moves money. The registry has to allow that, it happens at most once per run,
+/// // and only for a caller with the permission.
 /// .effectful()
 /// .requiring(["refunds:write"]);
 ///
@@ -84,26 +75,10 @@ impl<I> std::fmt::Debug for TypedTool<I> {
 }
 
 impl<I: DeserializeOwned + Send + 'static> TypedTool<I> {
-    /// A typed tool from a handler alone, no hand-written JSON Schema.
+    /// Creates a tool without a JSON Schema. The model sees only the line in `catalog`.
     ///
-    /// The same permissive `{"type":"object","additionalProperties":true}` shape
-    /// [`Tool::parameters`] already defaults to. The default
-    /// JSON action protocol never reads the schema, only native tool-calling transports do
-    ///, so on that path a hand-written literal is ceremony that can silently drift from the
-    /// handler's own input type.
-    ///
-    /// It exists so that skipping the schema does not also cost you the tool's declaration.
-    /// [`AgenticBuilder::typed_tool`](crate::agentic_runner::AgenticBuilder::typed_tool) is
-    /// this constructor plus registration in one call, and being one call is exactly why it
-    /// cannot be configured: the tool it builds is [`Safety::ReadOnly`](crate::tool::Safety)
-    /// and therefore [`Idempotency::Repeatable`](crate::tool::Idempotency). Build it here
-    /// instead and the `effectful`/`with_idempotency`/`with_timeout` builders are all still
-    /// in reach before you hand it to
-    /// [`tool`](crate::agentic_runner::AgenticBuilder::tool).
-    ///
-    /// **Declare effects honestly.** A handler that moves money registered as read-only is
-    /// not refused by anything: the effect opt-in has no effect to gate, and the at-most-once
-    /// ledger is never consulted, so a model that asks twice gets two.
+    /// This is enough for the default protocol. Function calling uses the schema, so create the
+    /// tool with [`new`](Self::new) or `derived` for it.
     #[must_use]
     pub fn from_handler<F, Fut>(
         name: impl Into<String>,
@@ -122,9 +97,8 @@ impl<I: DeserializeOwned + Send + 'static> TypedTool<I> {
         )
     }
 
-    /// A typed tool: `parameters` is the input's JSON Schema (served to native
-    /// tool-calling transports), `handler` receives the already-validated input and the
-    /// [`Invocation`] carrying the caller's authority.
+    /// Creates a tool with a JSON Schema that you write yourself. Function calling shows it to
+    /// the model.
     pub fn new<F, Fut>(
         name: impl Into<String>,
         catalog: impl Into<String>,
@@ -147,16 +121,15 @@ impl<I: DeserializeOwned + Send + 'static> TypedTool<I> {
         }
     }
 
-    /// Declare this tool effectful (the registry default-denies it unless opted in, and
-    /// the repeat policy defaults to [`Idempotency::Once`]).
+    /// Says that the tool changes something. It then needs a registry that allows effects, and
+    /// the same call runs once per run.
     #[must_use]
     pub fn effectful(mut self) -> Self {
         self.safety = Safety::Effectful;
         self
     }
 
-    /// Declare the permissions a caller must hold. The registry refuses the call when the
-    /// caller lacks any of them.
+    /// Sets the permissions the caller needs.
     #[must_use]
     pub fn requiring<It, S>(mut self, permissions: It) -> Self
     where
@@ -167,15 +140,14 @@ impl<I: DeserializeOwned + Send + 'static> TypedTool<I> {
         self
     }
 
-    /// Override the repeat policy (otherwise derived from
-    /// [`safety`](TypedTool::effectful)).
+    /// Changes whether the same call may run twice in a run.
     #[must_use]
     pub fn with_idempotency(mut self, idempotency: Idempotency) -> Self {
         self.idempotency = Some(idempotency);
         self
     }
 
-    /// Override the per-invocation timeout (default 30 s).
+    /// Changes how long a call may take. The default is 30 seconds.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -185,8 +157,10 @@ impl<I: DeserializeOwned + Send + 'static> TypedTool<I> {
 
 #[cfg(feature = "schema")]
 impl<I: DeserializeOwned + schemars::JsonSchema + Send + 'static> TypedTool<I> {
-    /// A typed tool whose input schema DERIVES from the input type (`schema` feature),
-    /// the catalog line and the native tool spec can never drift from the code.
+    /// Creates a tool whose JSON Schema comes from the type of the input, so the two always
+    /// match. Your type needs `#[derive(JsonSchema)]`.
+    ///
+    /// Needs the feature `schema`.
     pub fn derived<F, Fut>(name: impl Into<String>, catalog: impl Into<String>, handler: F) -> Self
     where
         F: Fn(I, Invocation) -> Fut + Send + Sync + 'static,

@@ -1,15 +1,8 @@
-//! Multi-session delegation: a child session behind the `Tool` contract.
+//! A tool that hands a task to a second run with its own model, its own tools and its own
+//! limits.
 //!
-//! Delegation is deliberately *not* a new orchestration concept, a subordinate is just a
-//! tool whose `invoke` builds and drives a whole child [`AgenticSession`] through its own
-//! [`Runner`], then summarizes the child's outcome as bounded evidence for the parent.
-//! Everything that makes single sessions safe applies transitively: the child runs under
-//! its own [`Bounds`](crate::bounds::Bounds), its evidence is fenced in the parent's
-//! transcript like any tool result, and an exhausted child is honest evidence
-//! (`{"stopped": …}`), never a fabricated answer. Each delegation is bounded by the child's
-//! own [`Bounds`](crate::bounds::Bounds) and the per-delegation timeout; there is no explicit
-//! cycle guard, so do not wire a child registry that transitively contains this same delegate
-//! (a self-referential registry would recurse until those budgets stop it).
+//! The first run sees only the summary of the second one. Do not give the second run a tool that
+//! leads back to the first, because nothing but the limits would end that.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,13 +17,14 @@ use crate::runner::{RunContext, RunOutcome, Runner};
 use crate::session::AgenticSession;
 use crate::tool::{Safety, Tool, ToolContext, ToolError, ToolRegistry};
 
-/// Builds a fresh child session from the parent's tool input (the "briefing").
+/// Creates the session of the specialist from the input that the lead wrote.
 pub type SessionBuilder<P> = dyn Fn(&Value) -> AgenticSession<P> + Send + Sync;
 
-/// Summarizes the child's outcome into the evidence object handed to the parent.
+/// Turns the outcome of the specialist into the result that the lead reads. Include the case
+/// that it stopped or failed.
 pub type OutcomeSummarizer<P> = dyn Fn(RunOutcome<<P as Protocol>::Output>) -> Value + Send + Sync;
 
-/// A subordinate session exposed to a parent as an allow-listable tool.
+/// A specialist that another run can call like a tool.
 pub struct DelegateTool<P: Protocol> {
     name: String,
     catalog: String,
@@ -54,10 +48,14 @@ impl<P: Protocol> std::fmt::Debug for DelegateTool<P> {
 }
 
 impl<P: Protocol> DelegateTool<P> {
-    /// A delegate named `name` (its catalog line should tell the parent model what the
-    /// subordinate is good at and what input it expects). The child runs against
-    /// `provider` + `registry` + `params`, which may differ entirely from the parent's
-    /// (a cheaper model, a narrower tool belt).
+    /// Creates a specialist.
+    ///
+    /// `catalog` tells the lead what it can do and which input it expects. `build` creates its
+    /// session, and `summarize` turns its outcome into a result. The model, the tools and the
+    /// parameters can differ from those of the lead.
+    ///
+    /// If the specialist can change something, the tool counts as effectful too, and the
+    /// registry of the lead has to allow that.
     #[allow(
         clippy::too_many_arguments,
         reason = "a delegate is a whole child session: provider, registry, params, bounds \
@@ -89,24 +87,14 @@ impl<P: Protocol> DelegateTool<P> {
         }
     }
 
-    /// Override the whole-delegation timeout (default 300 s).
+    /// Changes how long the whole task may take. The default is 300 seconds.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Compact this child session's transcript under a budget before each model call.
-    ///
-    /// [`Runner::with_context_strategy`](crate::runner::Runner::with_context_strategy) calls
-    /// this "required for long runs that accumulate evidence past the model's context
-    /// window", and a delegated specialist is one of the two shapes in this crate that IS such a run, yet it was
-    /// reachable from both front doors and from neither nested shape. A run that cannot
-    /// compact does not degrade gracefully; it grows until the provider refuses the
-    /// transcript.
-    ///
-    /// `Arc` rather than a borrow, because the delegate outlives any stack frame that could
-    /// lend one.
+    /// Shortens the conversation of the specialist when it grows too long.
     #[must_use]
     pub fn with_context_strategy(
         mut self,
@@ -116,21 +104,10 @@ impl<P: Protocol> DelegateTool<P> {
         self
     }
 
-    /// Persist the *child's* step records too, so a delegated child run's reasoning is part
-    /// of the audit trail, not just its summarized result. Without this, only the parent's
-    /// tool-evidence step (the summary) is recorded.
+    /// Stores the steps of the specialist as well. Without it, the record has only its summary.
     ///
-    /// **The same recorder can serve both loops.** `seq` restarts at 1 for every session and
-    /// the child runs under the parent's caller, so the two used to write rows sharing a
-    /// `run_id` and a `seq` with nothing to separate them; steps recorded here now carry
-    /// [`scope`](crate::step::StepRecord::scope), naming this delegate.
-    ///
-    /// Unlike [`SubgraphNode`](crate::graph::SubgraphNode), which falls back to the run's
-    /// recorder, this must be attached deliberately, and that is a decision rather than an
-    /// omission. A node reads its driver's facts from a `NodeContext` that already exists; a
-    /// tool would have to be handed the run's audit sink through `ToolContext`, which would
-    /// give **every** tool write access to the trail in order to serve one. The narrower seam
-    /// is the one that stays true when a third-party tool is registered.
+    /// You can use the recorder of the lead. The steps of the specialist carry its name in
+    /// [`StepRecord::scope`](crate::step::StepRecord::scope).
     #[must_use]
     pub fn with_recorder(mut self, recorder: Arc<dyn Recorder>) -> Self {
         self.recorder = Some(recorder);

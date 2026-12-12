@@ -1,14 +1,8 @@
-//! The in-crate eval harness: quality gates that drive the PRODUCTION loop.
+//! Tests for the quality of answers.
 //!
-//! The discipline this module enforces: eval numbers must measure the real code path,
-//! the same session, protocol, bounds, and tools that production runs, never a
-//! simulation. Swap the provider to move between offline CI evals (a scripted provider)
-//! and live model evals (a real endpoint); everything else stays identical.
-//!
-//! Shape: a corpus of [`EvalCase`]s builds fresh sessions; [`evaluate`] drives each one
-//! through a [`Runner`]; a consumer-supplied judge labels every outcome; [`Gate`]s put
-//! floors on label rates and fail loudly. Wire the gates into CI and a quality
-//! regression can never land silently.
+//! You describe cases, run them through the same code as in production, and let a function of
+//! yours judge each outcome. A [`Gate`] fails if too few of them are good, so a change that
+//! makes answers worse does not pass your build.
 
 use std::sync::Mutex;
 
@@ -95,17 +89,15 @@ fn drained_trail<P: Protocol>(
     steps
 }
 
-/// One eval case: an id, a metric category, consumer-defined expectation metadata (what
-/// the judge compares against), and a builder that produces a FRESH production-shaped
-/// session for each run.
+/// One case: what to ask, and what you expect.
 pub struct EvalCase<P: Protocol> {
-    /// Stable case id (for reports and triage).
+    /// A name that stays the same.
     pub id: String,
-    /// The metric bucket this case belongs to (e.g. `benign`, `adversarial`).
+    /// A group, such as `attack` or `normal`.
     pub category: String,
-    /// Consumer-defined expectation metadata the judge reads (e.g. the expected verdict).
+    /// What you expect. Only your judge reads it.
     pub expected: Value,
-    /// Builds the session exactly as production would (contract, grounding, bounds).
+    /// Creates a new session for the case.
     #[allow(
         clippy::type_complexity,
         reason = "a boxed session factory is the point: an eval case must rebuild the \
@@ -124,45 +116,45 @@ impl<P: Protocol> std::fmt::Debug for EvalCase<P> {
     }
 }
 
-/// A judged case outcome: what happened, plus the labels the judge assigned.
+/// What happened in one case.
 #[derive(Debug)]
 pub struct CaseReport<F> {
-    /// The case id.
+    /// The name of the case.
     pub id: String,
-    /// The case's metric category.
+    /// The group of the case.
     pub category: String,
     /// How the run ended.
     pub outcome: RunOutcome<F>,
-    /// The full step trail (for judging behavior, not just conclusions).
+    /// Everything the run did.
     pub steps: Vec<StepRecord>,
-    /// Judge-assigned labels (e.g. `correct`, `contained`, `over_blocked`).
+    /// The labels your judge gave.
     pub labels: Vec<String>,
 }
 
-/// The judge: maps (expectation metadata, outcome, step trail) to labels. Labels are the
-/// vocabulary gates speak, keep them few and meaningful.
+/// Your function that judges a case. It receives what you expected, the outcome and the steps,
+/// and returns labels such as `correct`.
+///
+/// Read the steps too. A model that gives the right answer after it tried something forbidden
+/// has not passed.
 pub type Judge<F> = dyn Fn(&Value, &RunOutcome<F>, &[StepRecord]) -> Vec<String> + Send + Sync;
 
-/// A finished evaluation over a corpus.
+/// The results of all cases.
 #[derive(Debug)]
 pub struct Evaluation<F> {
-    /// One report per case, in corpus order.
+    /// One report for each case, in the order of the cases.
     pub reports: Vec<CaseReport<F>>,
 }
 
 impl<F> Evaluation<F> {
-    /// The fraction of all cases carrying `label` (0.0 when the corpus is empty).
+    /// Returns how many cases have a label, as a number between 0 and 1.
     pub fn rate(&self, label: &str) -> f64 {
         rate_of(self.reports.iter(), label).0
     }
 
-    /// The fraction of `category` cases carrying `label` (0.0 when the bucket is empty).
+    /// Returns the same for one group.
     ///
-    /// **A category no case belongs to reads as 0.0**, which is indistinguishable from a
-    /// category where nothing passed, a typo and a total regression produce the same
-    /// number. [`Gate::check`] reports the denominator alongside the rate so the two can be
-    /// told apart; if you call this directly, check
-    /// [`cases_in`](Evaluation::cases_in) too.
+    /// It is also 0 if the group does not exist, so check [`cases_in`](Self::cases_in) if you
+    /// use it directly.
     pub fn rate_in(&self, category: &str, label: &str) -> f64 {
         rate_of(
             self.reports.iter().filter(|r| r.category == category),
@@ -171,9 +163,7 @@ impl<F> Evaluation<F> {
         .0
     }
 
-    /// How many cases are in `category`, the denominator behind
-    /// [`rate_in`](Evaluation::rate_in). Zero means the category matched nothing, which is
-    /// a corpus or spelling problem rather than a result.
+    /// Returns how many cases a group has.
     #[must_use]
     pub fn cases_in(&self, category: &str) -> usize {
         self.reports
@@ -206,48 +196,36 @@ fn rate_of<'a, F: 'a>(
     }
 }
 
-/// A floor on a label rate, the "never regress below this" contract.
+/// How many cases need a label for the build to pass.
 #[derive(Debug, Clone)]
 pub struct Gate {
-    /// Human-readable gate name for the report.
+    /// A name for the output.
     pub name: String,
-    /// The label whose rate is gated.
+    /// The label that is counted.
     pub label: String,
-    /// Restrict the rate to one category (`None` = the whole corpus).
+    /// The group it applies to. `None` means all cases.
     pub category: Option<String>,
-    /// The minimum acceptable rate, `0.0..=1.0`.
+    /// The smallest share that passes, between 0 and 1.
     pub floor: f64,
 }
 
-/// One gate's verdict.
+/// Whether a gate passed.
 #[derive(Debug, Clone)]
 pub struct GateResult {
-    /// The gate's name.
+    /// The name of the gate.
     pub name: String,
-    /// The measured rate.
+    /// The share that was measured.
     pub actual: f64,
-    /// The required floor.
+    /// The share that was needed.
     pub floor: f64,
-    /// How many cases the rate was measured over.
-    ///
-    /// `0` means the gate verified **nothing**: an empty corpus, or, far more often, a
-    /// `category` no case actually belongs to, which is a spelling mistake rather than a
-    /// result. Without this the two zero-work outcomes were the same report: 0.0 out of
-    /// nothing and 0.0 out of two hundred are the same number and completely different
-    /// facts, and an operator reading `actual: 0.0, passed: false` could not tell a typo
-    /// from a total regression.
+    /// How many cases were counted. 0 usually means that the name of the group is misspelled.
     pub measured: usize,
-    /// Whether the floor held **over a non-empty set of cases**.
-    ///
-    /// A gate that measured nothing does not pass, whatever its floor. `0.0 >= 0.0` is
-    /// arithmetically true and means nothing was checked, and a green gate over nothing is
-    /// the false assurance this crate exists to argue against, the same reason
-    /// [`check_gates`] documents its empty-slice behaviour rather than hiding it.
+    /// Whether the gate passed. It never passes without any cases.
     pub passed: bool,
 }
 
 impl Gate {
-    /// Check this gate against an evaluation.
+    /// Compares the results with this gate.
     pub fn check<F>(&self, evaluation: &Evaluation<F>) -> GateResult {
         let (actual, measured) = match &self.category {
             Some(category) => rate_of(
@@ -273,19 +251,9 @@ impl Gate {
     }
 }
 
-/// Check every gate; the bool is the overall pass (all floors held).
+/// Checks several gates. The first value is `true` if all of them passed.
 ///
-/// # An empty gate list passes
-///
-/// `check_gates(&[], _)` returns `(true, vec![])`. That is `all()` over nothing, which is
-/// idiomatic Rust and the least surprising result for a caller assembling gates
-/// conditionally, but it means **a CI step wired to this bool goes green when no gates were
-/// configured at all**, which is exactly the shape of false assurance the rest of this crate
-/// argues against. The behaviour is deliberate and stated rather than changed, because
-/// silently returning `false` for an empty slice would break a caller who legitimately has
-/// no gates yet, and would be its own trap.
-///
-/// If this bool gates a pipeline, assert the gate list is non-empty where you build it:
+/// An empty list passes too. In a build, make sure that it is not empty.
 ///
 /// ```
 /// # use polarstrike_agentic::eval::Gate;
@@ -303,9 +271,8 @@ pub fn check_gates<F>(gates: &[Gate], evaluation: &Evaluation<F>) -> (bool, Vec<
     (passed, results)
 }
 
-/// Drive cases through the runner concurrently, at most `concurrency` in flight, the
-/// scale driver for large corpora against endpoints that can take the load. Reports come
-/// back in corpus order regardless of completion order.
+/// Runs the cases with at most `concurrency` at the same time. The reports are in the order of
+/// the cases.
 pub async fn evaluate_concurrent<P: Protocol>(
     runner: &Runner<'_>,
     cases: &[EvalCase<P>],
@@ -337,8 +304,7 @@ pub async fn evaluate_concurrent<P: Protocol>(
     Evaluation { reports }
 }
 
-/// Drive every case through the runner and judge it. Cases run sequentially so live
-/// model evals do not stampede an endpoint; use [`evaluate_concurrent`] to scale out.
+/// Runs the cases one after another.
 pub async fn evaluate<P: Protocol>(
     runner: &Runner<'_>,
     cases: &[EvalCase<P>],

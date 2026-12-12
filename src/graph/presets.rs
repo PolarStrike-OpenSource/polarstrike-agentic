@@ -1,23 +1,17 @@
-//! Prebuilt graph shapes for the common multi-step patterns, so you don't re-wire them by
-//! hand. Each returns a validated [`Graph`] you drive with a [`GraphRunner`](super::GraphRunner).
+//! Two workflows that are needed often, ready to use.
 //!
-//! - [`reflection`], a maker/critic loop (draft → critique → revise until approved).
-//! - [`supervisor`], a supervisor that routes to worker nodes until it decides it is done.
-//!
-//! A **ReAct** loop (reason → act → observe → repeat) is just a single
-//! [`AgenticNode`](super::AgenticNode) with tools, or, without a graph at all, an
-//! [`AgenticBuilder`](crate::agentic_runner::AgenticBuilder); no preset is needed. **Plan-and-execute** is
-//! a [`supervisor`] whose supervisor node writes a plan into the state and whose `route`
-//! walks it.
+//! [`reflection`] lets one step write and another review until the result is good.
+//! [`supervisor`] lets one step hand out work. Both return an ordinary [`Graph`].
 
 use std::sync::Arc;
 
 use super::node::Node;
 use super::{END, Graph, GraphBuildError, GraphState};
 
-/// A reflection loop: `maker` produces a draft, `critic` critiques it, and the graph loops
-/// back to `maker` until `approved` reads true (or a [`GraphBounds`](super::GraphBounds)
-/// backstop stops it). The node names come from the nodes themselves; `maker` is the entry.
+/// Creates a workflow in which `maker` writes, `critic` reviews, and the two repeat until
+/// `approved` returns `true`.
+///
+/// [`GraphBounds`](crate::graph::GraphBounds) end it if that never happens.
 ///
 /// ```
 /// # use polarstrike_agentic::graph::{FnNode, GraphState, NodeError, presets};
@@ -32,7 +26,7 @@ use super::{END, Graph, GraphBuildError, GraphState};
 ///
 /// # Errors
 ///
-/// A [`GraphBuildError`] if the two nodes collide or the graph is otherwise invalid.
+/// Returns a [`GraphBuildError`] if both steps have the same name.
 pub fn reflection<S, M, C>(
     maker: M,
     critic: C,
@@ -64,18 +58,14 @@ where
         .build()
 }
 
-/// A supervisor pattern: the `supervisor` node runs, then `route` picks the next worker (by
-/// name) from the state, or `None` to finish. Each worker loops back to the supervisor, so
-/// the supervisor stays in control until it is done. Cycles are bounded by
-/// [`GraphBounds`](super::GraphBounds).
+/// Creates a workflow in which one step decides who works next.
 ///
-/// `route` reads whatever decision the supervisor node wrote into the state; returning
-/// [`END`] or `None` ends the run.
+/// After each turn, `route` reads the state and returns the name of a worker, or `None` to
+/// finish. After a worker, the supervisor has its turn again.
 ///
 /// # Errors
 ///
-/// A [`GraphBuildError`] if names collide, a worker is unnamed-duplicate, or the graph is
-/// otherwise invalid.
+/// Returns a [`GraphBuildError`] if two steps have the same name.
 pub fn supervisor<S>(
     supervisor: impl Node<S> + 'static,
     workers: impl IntoIterator<Item = Arc<dyn Node<S>>>,

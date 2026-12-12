@@ -158,8 +158,8 @@ not a checked claim.
 
 - [`resilient_provider`](../resilient_provider), the same failover seen from the transport
   side, using the crate's real retry / failover / cache stack rather than a script.
-- [`docs/providers.md`](../../docs/providers.md) §"Attribution: what actually served the
-  round", and [`docs/sessions.md`](../../docs/sessions.md) §"Spend ceilings".
+- [Control spending](../../docs/running/spending.md), prices, limits and a ledger across
+  runs, and [which model answered](../../docs/operate/records.md#know-which-model-answered).
 
 ---
 

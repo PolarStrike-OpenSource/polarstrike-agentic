@@ -199,8 +199,8 @@ the gate would still look fine."* Both runs' fall-through arms panic.
 
 - [`../hitl_approval/README.md`](../hitl_approval/README.md), the half this example stops
   short of: persist the checkpoint, apply the human's decision as a state update, resume.
-- [`../../docs/workflows.md`](../../docs/workflows.md), the prose chapter, including the
-  human-in-the-loop interrupt and the note that pausing never launders the wall-clock budget.
+- [Wait for a person in a workflow](../../docs/workflows/wait-for-a-person.md), the pause in
+  prose, and what carries over it.
 
 ---
 

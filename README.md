@@ -2,7 +2,8 @@
 
 [![MSRV](https://img.shields.io/badge/MSRV-1.88-blue)](#msrv-and-stability-policy)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#license)
-[![crates.io](https://img.shields.io/badge/crates.io-not%20yet%20published-lightgrey)](#status)
+[![crates.io](https://img.shields.io/crates/v/polarstrike-agentic)](https://crates.io/crates/polarstrike-agentic)
+[![docs.rs](https://img.shields.io/docsrs/polarstrike-agentic)](https://docs.rs/polarstrike-agentic)
 
 A security-first agentic AI framework for Rust.
 
@@ -25,8 +26,8 @@ an audit.
 
 ## Status
 
-Version 1.0.0. **Not yet published to crates.io**; depend on it from git (see
-[Install](#install)). Versions and their changes are recorded in
+Version 1.0.1, published on [crates.io](https://crates.io/crates/polarstrike-agentic).
+Versions and their changes are recorded in
 [`CHANGELOG.md`](CHANGELOG.md), and the compatibility promises in
 [`STABILITY.md`](STABILITY.md), each beside the test that enforces it.
 
@@ -52,11 +53,9 @@ stays flat across 20,000 runs, and chunking stays linear on a large document.
 
 ## Install
 
-Until the first crates.io release, depend on the repository:
-
 ```toml
 [dependencies]
-polarstrike-agentic = { git = "https://github.com/PolarStrike-OpenSource/polarstrike-agentic", branch = "main" }
+polarstrike-agentic = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -85,7 +84,7 @@ provider, such as a FIPS-validated one, turns it off and installs its own once a
 before building any provider:
 
 ```toml
-polarstrike-agentic = { git = "https://github.com/PolarStrike-OpenSource/polarstrike-agentic", branch = "main", default-features = false, features = ["client"] }
+polarstrike-agentic = { version = "1.0", default-features = false, features = ["client"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "fips"] }
 ```
 
@@ -229,11 +228,19 @@ credential-shaped material before it can reach a consumer's logs.
 
 ## Documentation
 
-The guide lives in [`docs/`](docs/README.md): architecture, sessions and checkpoints, the
-protocol, tools, providers, records and eval, memory and context, the security model, and a
-comparison with LangChain. The per-item reference is the rustdoc
-(`cargo doc --all-features --open`); the crate builds under `#![deny(missing_docs)]`, so
-every public item is documented.
+The complete documentation is in [`docs/`](docs/README.md). Good places to start:
+
+| You want to | Read |
+|---|---|
+| Decide whether it fits | [Decide if it fits](docs/get-started/use-cases.md) |
+| Run something in five minutes | [Quickstart](docs/get-started/quickstart.md) |
+| Understand the loop | [How a run works](docs/concepts/how-a-run-works.md) |
+| Review the defenses | [Security model](docs/security/security-model.md) |
+| Find any guide | [Table of contents](docs/SUMMARY.md) |
+| Look up a type or a function | [API reference](docs/reference/api/README.md), or [docs.rs](https://docs.rs/polarstrike-agentic) |
+
+Every public type and function is explained in the source. The API reference, docs.rs and your
+editor all show that same text.
 
 ## Examples
 
@@ -272,8 +279,9 @@ The two live examples, `live_validation` and `live_advanced`, need a local
 [Ollama](https://ollama.com) (still no paid key) and produced the table in
 [Status](#status).
 
-[`docs/use-cases.md`](docs/use-cases.md) maps each example to the problem it solves, and
-says plainly when this crate is the wrong choice.
+[Examples](docs/reference/examples.md) lists them by the problem they solve, and
+[Decide if it fits](docs/get-started/use-cases.md) says plainly when this crate is the wrong
+choice.
 
 ## Verify the claims yourself
 
@@ -300,8 +308,8 @@ by the next one, which names the file it restored.
 ```
 
 The full pass takes about half an hour on a warm build cache. The `--check-*` modes need no
-build and finish in milliseconds; `--check-defences` reads the numbered defence list out of
-[`docs/security-model.md`](docs/security-model.md) and fails if any defence is held down by
+build and finish in milliseconds; `--check-defences` reads the list of defences out of
+[`docs/security/security-model.md`](docs/security/security-model.md) and fails if any defence is held down by
 no bait. If you break a guarantee and the suite stays green, that is a defect worth
 reporting, and there is an issue template for it.
 
@@ -368,8 +376,8 @@ always listed in [`CHANGELOG.md`](CHANGELOG.md) under **Changed** with migration
 ## Security
 
 Please report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md), not in
-a public issue. [`docs/security-model.md`](docs/security-model.md) describes the threat model
-and every defence the crate implements.
+a public issue. The [security model](docs/security/security-model.md) describes the threat
+model and every defence the crate implements.
 
 ## Contributing
 

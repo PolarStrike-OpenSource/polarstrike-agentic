@@ -1,10 +1,8 @@
-//! Response caching: identical requests answered from a cache, over any provider.
+//! Answers a request that was already made without asking the model again.
 //!
-//! Useful for deterministic replay in tests/evals and for cost control on repeated
-//! prompts. The cache key covers the model, the sampling parameters, and the full
-//! transcript, a cache can never bleed answers across different conversations. Be
-//! deliberate about caching at `temperature > 0`: you are trading response diversity
-//! for cost, which is usually right for evals and usually wrong for creative use.
+//! Two requests are the same only if the model, the parameters and the whole conversation are
+//! the same. This is useful for tests and for questions that repeat. With a high temperature,
+//! remember that you get the same answer each time.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,17 +13,18 @@ use async_trait::async_trait;
 use super::{ChatParams, ChatReply, Provider, ProviderError};
 use crate::message::Message;
 
-/// A pluggable response cache. Implementations own eviction and persistence.
+/// A place for replies. Implement it over your own cache, and decide there how long a reply
+/// stays.
 #[async_trait]
 pub trait ResponseCache: Send + Sync {
-    /// The cached reply for `key`, if any.
+    /// Returns the reply that was stored under a key.
     async fn get(&self, key: &str) -> Option<ChatReply>;
 
-    /// Store a reply under `key`.
+    /// Stores a reply under a key.
     async fn put(&self, key: String, reply: ChatReply);
 }
 
-/// The reference cache: bounded, in-memory, FIFO eviction.
+/// A cache in memory. When it is full, the oldest reply is removed.
 #[derive(Debug)]
 pub struct InMemoryCache {
     capacity: usize,
@@ -33,7 +32,7 @@ pub struct InMemoryCache {
 }
 
 impl InMemoryCache {
-    /// A cache holding at most `capacity` replies (oldest evicted first).
+    /// Creates a cache for at most `capacity` replies.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -72,9 +71,7 @@ impl ResponseCache for InMemoryCache {
     }
 }
 
-/// A caching wrapper over any provider.
-///
-/// # Examples
+/// Answers repeated requests from a cache.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -82,7 +79,7 @@ impl ResponseCache for InMemoryCache {
 /// use polarstrike_agentic::provider::cache::{CachedProvider, InMemoryCache};
 /// use polarstrike_agentic::provider::known;
 ///
-/// // Identical requests are answered from the cache, and cached replies are never charged.
+/// // The same request is answered from the cache and costs nothing.
 /// let provider = CachedProvider::new(known::ollama(), Arc::new(InMemoryCache::new(1_000)))
 ///     .with_namespace("triage-v3");
 /// ```
@@ -101,7 +98,7 @@ impl<P> std::fmt::Debug for CachedProvider<P> {
 }
 
 impl<P: Provider> CachedProvider<P> {
-    /// Wrap `inner` with `cache`, in the global (unnamespaced) key space.
+    /// Wraps a provider with a cache.
     pub fn new(inner: P, cache: Arc<dyn ResponseCache>) -> Self {
         Self {
             inner,
@@ -110,14 +107,10 @@ impl<P: Provider> CachedProvider<P> {
         }
     }
 
-    /// Partition this wrapper's key space, pass the realm id when one cache instance is
-    /// shared across realms.
+    /// Separates the replies of one customer from those of the others. Pass the realm if several
+    /// customers share a cache.
     ///
-    /// The transcript is already part of the key, so a cross-realm hit requires two
-    /// realms to send byte-identical transcripts. That is unlikely and not impossible: a
-    /// templated system prompt with no realm-specific grounding produces exactly that.
-    /// Since the consequence is one realm reading a reply generated for another, the
-    /// partition is worth the one line.
+    /// Without it, two customers who send exactly the same conversation get the same reply.
     #[must_use]
     pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
         self.namespace = namespace.into();

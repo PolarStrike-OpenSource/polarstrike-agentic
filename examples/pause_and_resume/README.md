@@ -165,8 +165,9 @@ output would notice. The budget-laundering claim is the one with a `panic!` and 
 - [`cost_governance`](../cost_governance/README.md), the spend ceilings this example carries
   across a pause, examined on their own terms (pricing per model served, not per model asked
   for).
-- [`docs/sessions.md`](../../docs/sessions.md), every bound, every stop reason, and the
-  checkpoint/resume contract in prose.
+- [Pause, resume and cancel](../../docs/running/pause-and-resume.md) and
+  [Budgets and honest stops](../../docs/concepts/budgets.md), what a checkpoint carries over and
+  every limit a run has.
 
 ---
 

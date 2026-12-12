@@ -138,8 +138,8 @@ replaced by an explicit `{"truncated": true, …}` marker rather than silently c
 
 - `multi_realm_rag`, the same wiring over a corpus that several customers share, where
   leaving `.scoped_by_realm()` off is a cross-realm leak.
-- [`docs/security-model.md`](../../docs/security-model.md), the fencing layer in context,
-  and the twelve other defences around it.
+- [Answer from your documents](../../docs/data/retrieval.md), retrieval in prose, and
+  [Security model](../../docs/security/security-model.md), the defenses around it.
 
 ---
 

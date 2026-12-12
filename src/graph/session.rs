@@ -1,8 +1,8 @@
-//! The sans-IO graph executor: a resumable state machine the driver advances, one
-//! super-step at a time. It performs no IO, it hands the driver a [`GraphTurn`] (run these
-//! nodes, pause for a human, finished, or stopped) and the driver runs the node bodies and
-//! feeds their results back. Same inversion as [`AgenticSession`](crate::session::AgenticSession):
-//! testable without a network, relayable, and checkpointable.
+//! One run of a workflow as a value that you move forward yourself.
+//!
+//! It never runs a step. It returns a [`GraphTurn`] that says what has to happen next. You do it
+//! and feed the updates back. [`GraphRunner`](crate::graph::GraphRunner) does this for you in
+//! the usual case.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -16,69 +16,28 @@ use super::GraphState;
 use super::build::{Branch, END, Graph};
 use crate::step::Usage;
 
-/// The budget envelope for one graph run, the graph-level analogue of
-/// [`Bounds`](crate::bounds::Bounds). A runaway workflow (a cycle that never converges, a
-/// fan-out that explodes) becomes an honest [`GraphStopReason`], never an infinite loop.
-///
-/// Every field has a `with_*` builder, so configuration composes from
-/// `GraphBounds::default()` without a struct literal, a future ceiling is then an additive
-/// change for every consumer instead of a source break. The fields stay `pub` (and the
-/// struct exhaustive) on purpose: bounds are plain data, and a consumer that writes a full
-/// literal is opting into a compile error when the envelope grows.
-///
-/// That contract is why the builders exist at all. Its session twin has carried them since
-/// it shipped and rests its exhaustiveness on them; this type had none, so its literal was
-/// the *only* way to configure a graph and "opting in" was not a choice anyone made. The
-/// day it gained [`pricing`](GraphBounds::pricing) every consumer broke with nowhere to
-/// move to.
+/// The limits of one run of a workflow. Start from `GraphBounds::default()` and change what you
+/// need.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphBounds {
-    /// Maximum super-steps (BSP rounds) before the run stops, the coarse cycle bound.
+    /// How many rounds there may be. Steps that run at the same time are one round. Default: 50.
     pub max_super_steps: u32,
-    /// Maximum times any single node may run, the fine cycle bound.
+    /// How often one step may run. Default: 25.
     pub max_node_visits: u32,
-    /// Maximum nodes in one frontier (fan-out width cap).
+    /// How many steps may run at the same time. Default: 32.
     pub max_frontier: usize,
-    /// Wall-clock ceiling for the whole run.
+    /// How long the workflow may work. Default: 600 seconds.
     pub wall_clock: Duration,
-    /// Cumulative tokens across every node that reports spend
-    /// ([`Node::run_metered`](crate::graph::Node::run_metered)).
-    ///
-    /// The other four ceilings bound a run's *shape* and none of them can tell eight cheap
-    /// nodes from eight nodes each carrying a 200k-token context, the same argument the
-    /// session bounds make for one loop, with more force here, because a graph is where
-    /// per-node budgets multiply. A node that makes no model calls accrues nothing, so this
-    /// only binds graphs that actually spend.
+    /// How many tokens all steps may use together. Default: 1,000,000.
     #[serde(default = "default_graph_tokens")]
     pub max_total_tokens: u64,
-    /// Cumulative accrued cost, in micro-currency, across the run.
-    ///
-    /// Enforceable only when *something* prices the tokens, see
-    /// [`pricing`](GraphBounds::pricing) for which side does it. With neither the graph nor
-    /// its nodes priced, accrued cost stays zero and this ceiling never fires; the token
-    /// ceiling always applies and is the one to set when you have no rates.
+    /// What all steps may cost together, in millionths of your currency. Default: 20,000,000,
+    /// which is 20.00. It needs prices, here or on the steps.
     #[serde(default = "default_graph_cost")]
     pub max_cost_micros: u64,
-    /// Rates for the workflow as a whole, priced by the graph rather than by its nodes.
-    ///
-    /// **Who prices is exclusive, and that is the point.** With `None` (the default) the
-    /// graph trusts each node's reported [`Usage::cost_micros`](crate::step::Usage) and sums
-    /// it. With `Some(table)` the graph prices every node's reported tokens itself and
-    /// **ignores** what the nodes charged. There is no mode where both apply, because the
-    /// obvious heuristic, "price it if the node reported zero", silently double-charges a
-    /// node whose model genuinely is free, and silently trusts a node whose table was
-    /// misconfigured to zero. One owner per number.
-    ///
-    /// This exists because a graph cost ceiling without it is close to inert in practice: it
-    /// binds only if every node was independently handed a [`PricingTable`](crate::bounds::PricingTable), so a workflow
-    /// wanting one spend ceiling had to repeat one table across every node it composed, and
-    /// forgetting one node did not fail, it just quietly stopped counting that node.
-    ///
-    /// A graph-owned table prices at [`PricingTable::default`](crate::bounds::PricingTable)'s
-    /// rate rather than per model: the graph receives a node's `Usage` already aggregated
-    /// across that node's rounds, with no model id attached, so there is nothing to resolve
-    /// a per-model rate against. Price per model in the nodes' own
-    /// [`Bounds`](crate::bounds::Bounds) when the distinction matters to you.
+    /// The prices for the whole workflow. With `None`, the default, the cost is the sum of what
+    /// the steps report. With a table, the workflow calculates it itself and ignores what they
+    /// report.
     #[serde(default)]
     pub pricing: Option<crate::bounds::PricingTable>,
 }
@@ -108,103 +67,82 @@ impl Default for GraphBounds {
 }
 
 impl GraphBounds {
-    /// Replace the super-step ceiling, the coarse cycle bound.
+    /// Limits how many rounds there may be.
     #[must_use]
     pub const fn with_max_super_steps(mut self, steps: u32) -> Self {
         self.max_super_steps = steps;
         self
     }
 
-    /// Replace the per-node visit cap, the fine cycle bound.
+    /// Limits how often one step may run. This ends a loop that never finishes.
     #[must_use]
     pub const fn with_max_node_visits(mut self, visits: u32) -> Self {
         self.max_node_visits = visits;
         self
     }
 
-    /// Replace the fan-out width cap.
+    /// Limits how many steps may run at the same time.
     #[must_use]
     pub const fn with_max_frontier(mut self, width: usize) -> Self {
         self.max_frontier = width;
         self
     }
 
-    /// Replace the wall-clock ceiling for the whole run.
+    /// Limits how long the workflow may work. The time it waits for a person does not count.
     #[must_use]
     pub const fn with_wall_clock(mut self, limit: Duration) -> Self {
         self.wall_clock = limit;
         self
     }
 
-    /// Replace the aggregate token ceiling.
+    /// Limits the tokens of all steps together.
     #[must_use]
     pub const fn with_max_total_tokens(mut self, tokens: u64) -> Self {
         self.max_total_tokens = tokens;
         self
     }
 
-    /// Replace the aggregate cost ceiling. Enforceable only when something prices the
-    /// tokens, see [`pricing`](GraphBounds::pricing).
+    /// Limits what all steps may cost together, in millionths of your currency. It needs prices.
     #[must_use]
     pub const fn with_max_cost_micros(mut self, micros: u64) -> Self {
         self.max_cost_micros = micros;
         self
     }
 
-    /// Price the workflow at the graph level, ignoring what its nodes charged.
-    ///
-    /// Read [`pricing`](GraphBounds::pricing) before reaching for this: it makes the graph
-    /// the sole owner of cost for the run.
+    /// Sets prices for the whole workflow. The cost that the steps report is then ignored, so
+    /// nothing is counted twice.
     #[must_use]
     pub fn with_pricing(mut self, pricing: crate::bounds::PricingTable) -> Self {
         self.pricing = Some(pricing);
         self
     }
 
-    /// Whether the cost ceiling can actually fire.
+    /// Returns `true` if the workflow has prices of its own.
     ///
-    /// `false` means [`max_cost_micros`](GraphBounds::max_cost_micros) is inert **from the
-    /// graph's side**: nothing here prices anything, so cost accrues only from what the
-    /// nodes themselves report, and a workflow composed of unpriced nodes will run past any
-    /// figure set here without stopping. A cost ceiling that cannot fire looks exactly like
-    /// one that has not fired yet, which is the whole reason this is worth asking.
-    ///
-    /// `true` means a non-free table is attached and the graph prices every reported token
-    /// itself. It says nothing about the nodes: they may be priced too (their figures are
-    /// then ignored, one owner per number) or not at all.
+    /// `false` means that the limit on cost works only if the runs in the steps have prices.
     #[must_use]
     pub fn cost_ceiling_is_enforceable(&self) -> bool {
         self.pricing.as_ref().is_some_and(|table| !table.is_free())
     }
 }
 
-/// Why a graph run stopped without reaching the end, always honest, never a fabricated
-/// result; the consumer owns the fallback.
+/// Why a workflow ended before its end. New reasons can be added, so end a `match` with `_`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum GraphStopReason {
-    /// The super-step budget was exhausted.
+    /// There were too many rounds.
     SuperStepsExhausted,
-    /// A node reached its visit cap (a cycle that did not converge).
+    /// One step ran too often. Usually a loop does not come to an end.
     NodeVisitCapReached,
-    /// A frontier exceeded the fan-out width cap.
+    /// Too many steps would have run at the same time.
     FrontierTooWide,
-    /// The run exceeded its wall-clock ceiling.
+    /// The workflow took too long.
     WallClockExceeded,
-    /// Cumulative tokens across the run reached
-    /// [`GraphBounds::max_total_tokens`](GraphBounds::max_total_tokens).
+    /// All steps together used too many tokens.
     TokenBudgetExhausted,
-    /// Cumulative cost across the run reached
-    /// [`GraphBounds::max_cost_micros`](GraphBounds::max_cost_micros).
+    /// All steps together cost too much.
     CostBudgetExhausted,
-    /// The driver gave the run up. **No ceiling was reached.**
-    ///
-    /// The graph twin of [`StopReason::Cancelled`](crate::bounds::StopReason::Cancelled), and
-    /// the reason [`stop_now`](GraphSession::stop_now) was missing: it is documented as the
-    /// honest way for a driver to say a run was given up, and every reason it would accept
-    /// claimed a budget the run had not spent. A supervisor cancelling a workflow had to
-    /// report a fabricated exhaustion, in an enum whose own contract is *always honest,
-    /// never a fabricated result*.
+    /// Someone decided to stop. No limit was reached.
     Cancelled,
 }
 
@@ -224,130 +162,68 @@ impl fmt::Display for GraphStopReason {
 }
 
 impl GraphStopReason {
-    /// Whether this stop was caused by a *spend* ceiling rather than by the shape of the run.
-    ///
-    /// The twin of [`StopReason::is_budget`](crate::bounds::StopReason::is_budget), which the
-    /// session half has had since it shipped. A consumer routing stops needs the same
-    /// question answered here, more so, because a graph is where per-node budgets multiply,
-    /// so a workflow is the shape most likely to stop on spend. Without it the only way to
-    /// ask was to match the variants, which `#[non_exhaustive]` makes a wildcard: every new
-    /// spend reason would silently route as “not spend”.
+    /// Returns `true` if the workflow stopped because of tokens or cost.
     #[must_use]
     pub const fn is_budget(&self) -> bool {
         matches!(self, Self::TokenBudgetExhausted | Self::CostBudgetExhausted)
     }
 }
 
-/// What kind of graph audit record this is.
-///
-/// **Deliberately exhaustive, do not add `#[non_exhaustive]`, and this paragraph is why.**
-///
-/// Its twin [`StepKind`](crate::step::StepKind) *is* `non_exhaustive`, with a written reason:
-/// the audit taxonomy is grow-prone, so consumer `match`es should carry a wildcard rather
-/// than break on each addition. The same reason appears to apply here, this enum has already
-/// grown once (`Interrupted` arrived with human-in-the-loop), and the record type below even
-/// says "like its twin it grows". Every signal points at making the two agree.
-///
-/// The signals are wrong, because the openness here is load-bearing.
-/// `wire_compatibility::the_node_record_kind_wire_tokens_are_pinned` matches this enum
-/// exhaustively **from outside the crate**, so a new kind fails to compile there until its
-/// serde token is pinned, and that token lands in consumers' databases and queries.
-/// `StepKind` and `GraphStopReason` cannot be guarded that way *because* they are
-/// `non_exhaustive`; their completeness is forced by in-crate tables instead, which is the
-/// weaker arrangement. Closing this asymmetry would trade a compiler-enforced guard for a
-/// hand-maintained one.
+/// What an entry of the record is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeRecordKind {
-    /// A node ran and produced an update.
+    /// A step ran.
     Ran,
-    /// The run paused at a human-in-the-loop interrupt.
+    /// The workflow stopped to wait for a person.
     Interrupted,
-    /// A node's body errored (the run then fails fast).
+    /// A step failed.
     Failed,
-    /// A framework note (resume, stop, finish).
+    /// A note about the workflow itself, such as its end.
     Note,
 }
 
-/// One graph-level audit record, the workflow analogue of
-/// [`StepRecord`](crate::step::StepRecord). Emitted by the session; persisted by the runner
-/// as the run happens.
+/// One entry in the record of a workflow.
 ///
-/// Like its twin it grows: it gained run identity and a timestamp after shipping, all under
-/// `#[serde(default)]` so persisted rows survive. The same two construction styles are
-/// supported on purpose, [`NodeRecord::new`] plus `with_*`/[`stamped`](NodeRecord::stamped)
-/// for fixtures and replay harnesses that want immunity to that growth, and the full struct
-/// literal (the fields stay `pub`, the struct exhaustive) for persistence layers that *want*
-/// a compile error the day the audit schema gains a field they do not store.
+/// Use [`run_id`](Self::run_id), [`scope`](Self::scope) and [`seq`](Self::seq) together to
+/// identify an entry, because [`seq`](Self::seq) starts at 1 in every workflow.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeRecord {
-    /// Monotonic sequence within the run, starting at 1.
+    /// The number of the entry, starting at 1.
     pub seq: u32,
-    /// The super-step this record belongs to.
+    /// The round it belongs to.
     pub super_step: u32,
-    /// The node name (or a marker like `"__graph__"` for framework notes).
+    /// The name of the step, or `__graph__` for a note about the workflow.
     pub node: String,
-    /// The record kind.
+    /// What the entry is about.
     pub kind: NodeRecordKind,
-    /// A one-line note on what happened.
+    /// A sentence about what happened.
     #[serde(default)]
     pub note: Option<String>,
-    /// How long the node ran, when the driver reported it.
+    /// How long the step took.
     #[serde(default)]
     pub duration: Option<Duration>,
-    /// The run this record belongs to, stamped by the driver.
-    ///
-    /// A graph's records had **no identity at all**: `seq` restarts at 1 per run, so two
-    /// runs sharing a recorder interleaved rows carrying identical numbers with nothing
-    /// saying which run wrote them, the same defect [`StepRecord`](crate::step::StepRecord) carried until it gained
-    /// these fields, left behind in its twin.
-    ///
-    /// It is also the join key. A graph writes node records here while its
-    /// [`AgenticNode`](crate::graph::AgenticNode)s write their inner steps to a
-    /// [`Recorder`](crate::record::Recorder); without a shared run id there is no way to ask
-    /// what a node actually *did*.
+    /// The id of the run. It is empty if
+    /// [`GraphRunner::with_caller`](crate::graph::GraphRunner::with_caller) was not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// The realm the run acted for, when scoped.
-    ///
-    /// **Serializes as `realm`.** It briefly did not: the `tenant` -> `realm` rename kept
-    /// `#[serde(rename = "tenant")]` so that already-written trails would keep loading. That
-    /// reasoning holds once a version is published and stops holding before it is, the crate
-    /// has never been released, so the only thing the old wire name protected was a
-    /// compatibility that had no one on the other side of it, at the cost of a field whose
-    /// Rust name and JSON key disagree forever. Changed while it is free. Pinned by
-    /// `tests/wire_compatibility.rs`; see `STABILITY.md` section 2 for the migration note.
+    /// The customer or workspace of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realm: Option<String>,
-    /// The principal the run acted for, when known.
+    /// The person or service the run acted for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
-    /// Wall-clock milliseconds since the Unix epoch when the driver persisted this record.
-    ///
-    /// A driver fact, like the identity above: the sans-IO session has no clock, and
-    /// `super_step` orders records within one run but says nothing across runs.
+    /// When the entry was stored, in milliseconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at_ms: Option<u64>,
-    /// Which nested graph wrote this record, `None` for the run's own graph, otherwise the
-    /// `/`-joined path of [`SubgraphNode`](crate::graph::SubgraphNode) names enclosing it.
-    ///
-    /// **`seq` is unique per graph, not per run**, and a subgraph runs a graph of its own. So
-    /// one run recorded through one sink wrote a `seq` 1 for the parent and a `seq` 1 for the
-    /// child, and the two `__graph__` notes closing them were identical in *every* field:
-    /// same run, same seq, same node, same kind. `WHERE run_id = ? AND seq = 2` returned two
-    /// rows with nothing to tell them apart. That is the same ambiguity the identity fields
-    /// exist to remove between two runs, recurring inside one run across two layers, and it
-    /// appeared in the configuration
-    /// [`SubgraphNode::with_recorder`](crate::graph::SubgraphNode::with_recorder) recommends.
-    ///
-    /// The joinable key is `(run_id, scope, seq)`.
+    /// The names of the workflows around it, such as `review/legal`. It is empty in the outer
+    /// workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
 
 impl NodeRecord {
-    /// A record with only the fields the kernel always knows. Optional detail goes on
-    /// afterwards via `with_*` and [`stamped`](NodeRecord::stamped).
+    /// Creates an entry, for example for a test.
     #[must_use]
     pub fn new(seq: u32, super_step: u32, node: impl Into<String>, kind: NodeRecordKind) -> Self {
         Self {
@@ -365,26 +241,22 @@ impl NodeRecord {
         }
     }
 
-    /// Attach the one-line note describing what happened.
+    /// Adds a sentence about what happened.
     #[must_use]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
         self
     }
 
-    /// Attach how long the node ran, when the driver timed it.
+    /// Adds how long the step took.
     #[must_use]
     pub fn with_duration(mut self, duration: Duration) -> Self {
         self.duration = Some(duration);
         self
     }
 
-    /// Stamp identity and time onto a record on its way to the sink.
-    ///
-    /// Mirrors [`StepRecord::stamped`](crate::step::StepRecord::stamped), and for the same
-    /// reason: the graph session emits *what happened*, and only the driver knows who the
-    /// run acted for and what time it is. Putting either in the kernel would hand it an
-    /// authority object and a clock it is defined not to have.
+    /// Adds who the run acted for and when. [`GraphRunner`](crate::graph::GraphRunner) does
+    /// this. Do it yourself if you drive a session by hand.
     #[must_use]
     pub fn stamped(
         mut self,
@@ -408,13 +280,13 @@ impl NodeRecord {
     }
 }
 
-/// The result of running one node, fed back to the session in frontier order.
+/// The update of one step, to feed back into the session.
 pub struct NodeOutcome<S: GraphState> {
-    /// The node that ran.
+    /// The name of the step.
     pub node: String,
-    /// The update it produced (folded into the state via the reducer).
+    /// Its update.
     pub update: S::Update,
-    /// How long it took, if the driver timed it.
+    /// How long it took, if you measured it.
     pub duration: Option<Duration>,
 }
 
@@ -427,38 +299,32 @@ impl<S: GraphState> fmt::Debug for NodeOutcome<S> {
     }
 }
 
-/// What the driver must do next.
-///
-/// **Deliberately exhaustive**, no `#[non_exhaustive]`. This enum *is* the sans-IO
-/// protocol between session and driver: a driver that cannot handle a state cannot drive
-/// the session, so a wildcard arm here is a bug by construction. A new turn is a new
-/// obligation on every driver, semantically breaking regardless of any attribute, and
-/// the compile error on each driver's `match` is precisely the notification wanted.
+/// What the session needs from you next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphTurn {
-    /// Run these nodes (concurrently on a fan-out) against the current state, then feed the
-    /// results via [`GraphSession::feed_node_results`].
+    /// Run these steps with the current state and pass their updates to
+    /// [`GraphSession::feed_node_results`]. Several steps can run at the same time.
     RunNodes(Vec<String>),
-    /// Pause: these interrupt-before nodes are about to run. Present the state to a human,
-    /// then call [`GraphSession::resume_from_interrupt`].
+    /// Ask a person before these steps run. Then call [`GraphSession::resume_from_interrupt`].
     Interrupted(Vec<String>),
-    /// The graph reached the end with a final state (read it via [`GraphSession::state`]).
+    /// The workflow reached its end. Read the result with [`GraphSession::state`].
     Finished,
-    /// The graph stopped on a budget, an honest exhaustion.
+    /// The workflow reached a limit.
     Stopped(GraphStopReason),
 }
 
-/// Driver-misuse errors (feeding the session something it is not awaiting).
+/// The session was given something it did not ask for. This is a mistake in the code that drives
+/// it.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GraphSessionError {
-    /// Node results were fed while the session was not awaiting them.
+    /// Updates were fed, but the session does not wait for any.
     #[error("graph session is not awaiting node results")]
     NotAwaitingResults,
-    /// A resume was attempted while the session was not paused at an interrupt.
+    /// A decision was given, but the session does not wait for one.
     #[error("graph session is not paused at an interrupt")]
     NotAwaitingHuman,
-    /// The session already finished or stopped.
+    /// The run has already ended.
     #[error("graph session is over")]
     SessionOver,
 }
@@ -470,21 +336,15 @@ enum Phase {
     Over,
 }
 
-/// A pause point: everything that IS data about an in-flight graph run, the state, the
-/// frontier, super-step and visit counters, consumed wall clock, and any undrained records.
-/// It deliberately does NOT carry the [`Graph`] (the nodes + edges): that is *code*,
-/// re-supplied at [`GraphSession::resume`], so checkpoints stay plain data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-/// # Wire compatibility
+/// A workflow that waits, as plain data. Write it as JSON and continue it later with
+/// [`GraphSession::resume`].
 ///
-/// This is durable consumer data, a paused human-in-the-loop workflow can sit in a database
-/// for days before anyone approves it, so its serialized shape is a contract, pinned by
-/// `tests/wire_compatibility.rs`. The fields that can be absent carry `#[serde(default)]`, so
-/// a checkpoint written by an older build still loads; dropping one of those attributes, or
-/// adding a *required* field, breaks every stored workflow at deserialize time and does so
-/// silently at compile time. That is what the pin exists to make loud.
+/// It contains the state and the position. It does not contain the steps, so build the same
+/// workflow again. Protect the place where you store it, because whoever changes it can change
+/// what the workflow believes has happened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphCheckpoint<S> {
-    /// The shared state at the pause point.
+    /// The state at the pause.
     pub state: S,
     #[serde(default)]
     frontier: Vec<String>,
@@ -499,22 +359,22 @@ pub struct GraphCheckpoint<S> {
     stopped: Option<GraphStopReason>,
     #[serde(default)]
     seq: u32,
-    /// Wall clock consumed across all segments so far.
+    /// The time the workflow has worked, without the pauses.
     #[serde(default)]
     pub consumed: Duration,
-    /// Records emitted but not yet drained/persisted when the checkpoint was taken.
+    /// Entries of the record that were not yet taken with [`GraphSession::drain_records`].
     #[serde(default)]
     pub pending_records: Vec<NodeRecord>,
-    /// Spend accrued so far, carried across the pause.
-    ///
-    /// `#[serde(default)]` so a checkpoint written before aggregate budgets existed still
-    /// resumes, as an unspent run, which is the only honest reading of a record that never
-    /// stored the figure.
+    /// What the workflow has spent so far.
     #[serde(default)]
     pub usage: Usage,
 }
 
-/// The sans-IO graph executor. See the module docs for the model.
+/// One run of a workflow that you move forward yourself.
+///
+/// It never runs a step. It returns a [`GraphTurn`] that says what has to happen next. You do it
+/// and feed the updates back. [`GraphRunner`](crate::graph::GraphRunner) does this for you in the
+/// usual case.
 pub struct GraphSession<'g, S: GraphState> {
     graph: &'g Graph<S>,
     bounds: GraphBounds,
@@ -549,7 +409,7 @@ impl<S: GraphState> fmt::Debug for GraphSession<'_, S> {
 }
 
 impl<'g, S: GraphState> GraphSession<'g, S> {
-    /// Start a run over `graph` from `initial_state` under `bounds`.
+    /// Starts a run with a state.
     pub fn new(graph: &'g Graph<S>, bounds: GraphBounds, initial_state: S) -> Self {
         Self {
             frontier: vec![graph.entry().to_string()],
@@ -571,47 +431,33 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
         }
     }
 
-    /// The compiled graph this session runs (the driver uses it to fetch node bodies).
+    /// Returns the workflow.
     pub fn graph(&self) -> &Graph<S> {
         self.graph
     }
 
-    /// The current shared state.
+    /// Returns the current state.
     pub fn state(&self) -> &S {
         &self.state
     }
 
-    /// The number of super-steps completed so far.
+    /// Returns how many rounds are complete.
     pub fn super_step(&self) -> u32 {
         self.super_step
     }
 
-    /// Consume the session and take the final state.
+    /// Returns the state by value.
     pub fn into_state(self) -> S {
         self.state
     }
 
-    /// Drain the audit records emitted since the last drain (the driver persists them).
+    /// Returns the entries of the record since the last call and removes them from the session.
+    /// Store them, because nobody else does when you drive the session yourself.
     pub fn drain_records(&mut self) -> Vec<NodeRecord> {
         std::mem::take(&mut self.records)
     }
 
-    /// Emit a durable record that a node ran, WITHOUT advancing the state machine.
-    ///
-    /// For the siblings of a failed node. A fan-out super-step runs its nodes concurrently and
-    /// only feeds the batch to [`feed_node_results`](Self::feed_node_results) once all of them
-    /// return, but a driver that aborts on the first error never reaches that call, so a
-    /// sibling which actually executed (and performed real side effects) left no trace in the
-    /// audit trail at all. The streamed events showed it finishing while the durable record did
-    /// not, which is the worse direction of the two to disagree in.
-    ///
-    /// This records that it ran and nothing else: no state update is applied, no visit is
-    /// counted, and the super-step does not advance, the run is failing, and the record is
-    /// there to say what had already happened when it did.
-    /// Accrue what a node spent, so the aggregate ceilings can see it.
-    ///
-    /// Fed by the driver from [`Node::run_metered`](crate::graph::Node::run_metered); a
-    /// node that makes no model calls reports nothing and moves none of these counters.
+    /// Adds what a step spent, so that the limits see it.
     pub fn accrue_usage(&mut self, usage: &Usage) {
         self.usage.prompt_tokens = self.usage.prompt_tokens.saturating_add(usage.prompt_tokens);
         self.usage.completion_tokens = self
@@ -669,24 +515,16 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
             .saturating_add(usage.tool_invocations);
     }
 
-    /// What the whole run has spent, summed across every node that reported it.
+    /// Returns what all steps have spent.
     #[must_use]
     pub fn usage(&self) -> Usage {
         self.usage
     }
 
-    /// Emit a durable record that a node ran, WITHOUT advancing the state machine.
+    /// Writes into the record that a step ran, without moving on.
     ///
-    /// For the siblings of a failed node. A fan-out super-step runs its nodes concurrently and
-    /// only feeds the batch to [`feed_node_results`](Self::feed_node_results) once all of them
-    /// return, but a driver that aborts on the first error never reaches that call, so a
-    /// sibling which actually executed (and performed real side effects) left no trace in the
-    /// audit trail at all. The streamed events showed it finishing while the durable record did
-    /// not, which is the worse direction of the two to disagree in.
-    ///
-    /// This records that it ran and nothing else: no state update is applied, no visit is
-    /// counted, and the super-step does not advance, the run is failing, and the record is
-    /// there to say what had already happened when it did.
+    /// Use it when one of several steps failed and the others had already run. Their work then
+    /// appears in the record.
     pub fn record_ran(&mut self, node: &str, duration: Option<Duration>) {
         self.emit(
             node,
@@ -696,75 +534,19 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
         );
     }
 
-    /// Wall-clock budget still available: [`GraphBounds::wall_clock`] minus consumed time,
-    /// saturating at zero once exceeded.
-    ///
-    /// The graph twin of
-    /// [`AgenticSession::remaining_wall_clock`](crate::session::AgenticSession::remaining_wall_clock),
-    /// and it completes the pair `stop_now` needs. The kernel checks its ceilings only
-    /// *between* super-steps, so a node body that outlives the budget inside the driver's IO
-    /// is invisible to it. A driver bounds its own work with this and reports an elapse back
-    /// through [`stop_now`](GraphSession::stop_now), so the stop lands in the trail rather
-    /// than the run merely ceasing.
-    ///
-    /// [`GraphRunner`](crate::graph::GraphRunner) uses it for exactly that. It reads this
-    /// once per super-step and bounds each body by the smaller of it and the node's own
-    /// [`timeout`](crate::graph::Node::timeout), then reports the elapse through
-    /// [`stop_now`](GraphSession::stop_now). It used to bound bodies by the node's timer
-    /// alone, which is a different number with no relation to this one: a node dispatched
-    /// just under the ceiling answered only to its own, and node timers compose *upward*
-    /// (a retry advertises every attempt, a fallback both bodies), so the overrun grew with
-    /// nesting rather than shrinking.
+    /// Returns how much time is left. Use it as a limit for the steps you run yourself.
     #[must_use]
     pub fn remaining_wall_clock(&self) -> Duration {
         self.bounds.wall_clock.saturating_sub(self.elapsed())
     }
 
-    /// Record a driver-authored note in the trail **without advancing the run**.
-    ///
-    /// The graph twin of
-    /// [`AgenticSession::record_note`](crate::session::AgenticSession::record_note), and it
-    /// was missing: a graph driver could record that a node ran or failed and nothing else,
-    /// so a fact only the driver knows, a supervisor cancelling the workflow, a breaker
-    /// opening, an approval revoked between super-steps, had nowhere to go.
-    ///
-    /// Attributed to `"__graph__"` rather than to a node, because it is about the run and not
-    /// about any one node's body.
-    ///
-    /// One argument where the session's takes two: a [`StepRecord`](crate::step::StepRecord)
-    /// carries a `title` alongside its note and a [`NodeRecord`] does not, so a second
-    /// parameter here would be one this method throws away. Parallel signatures are not worth
-    /// a discarded argument.
+    /// Writes a note into the record. The run does not move.
     pub fn record_note(&mut self, note: &str) {
         self.emit("__graph__", NodeRecordKind::Note, Some(note), None);
     }
 
-    /// Force an honest stop from the driver's side, recording what was in flight.
-    ///
-    /// The graph twin of
-    /// [`AgenticSession::stop_now`](crate::session::AgenticSession::stop_now), and it was
-    /// missing, which matters most for exactly the drivers this kernel exists to enable.
-    /// A consumer driving the graph by hand (the sans-IO promise: testable without a
-    /// network, relayable, checkpointable) has no other way to say a run was given up:
-    /// without it the run simply stops existing and the trail's last word is whatever the
-    /// previous super-step wrote. The in-crate
-    /// [`GraphRunner`](crate::graph::GraphRunner) calls it too, when
-    /// [`remaining_wall_clock`](GraphSession::remaining_wall_clock) cuts a body short, a
-    /// run out of budget is a stop, not a failing node, and routing it here is what makes
-    /// the two indistinguishable to whoever reads the trail.
-    ///
-    /// The note names the frontier and does **not** claim those nodes did nothing: the driver
-    /// held them, and with concurrent dispatch may have completed several before abandoning.
-    /// An effectful one among them may well have landed, the same reading the at-most-once
-    /// ledger takes of a timed-out call, and the same wording the session's own abandonment
-    /// note carries.
-    ///
-    /// A run that is already over keeps its original reason and emits nothing.
-    ///
-    /// **When nothing was exceeded, the reason is [`GraphStopReason::Cancelled`]**, this
-    /// enum's contract is *always honest, never a fabricated result*, and every other reason
-    /// names a ceiling. A supervisor cancelling a workflow had no way to say so without
-    /// claiming one.
+    /// Ends the run from your side and writes the reason into the record. Use
+    /// [`GraphStopReason::Cancelled`] when someone decided to stop.
     pub fn stop_now(&mut self, reason: GraphStopReason) -> GraphTurn {
         if matches!(self.phase, Phase::Over) {
             return GraphTurn::Stopped(self.stopped.unwrap_or(reason));
@@ -821,8 +603,7 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
         self.stop(reason)
     }
 
-    /// Emit a durable record that a node's body failed, the driver calls this on a node error
-    /// so the audit trail shows WHERE a run died, not merely that it did.
+    /// Writes into the record that a step failed.
     pub fn record_failure(&mut self, node: &str, message: &str) {
         self.emit(
             node,
@@ -848,7 +629,8 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
         self.consumed.saturating_add(self.segment_started.elapsed())
     }
 
-    /// The pending turn (bounds-checked and phase-aware).
+    /// Returns what the session needs next. Call it first, also for a run that continues from a
+    /// checkpoint.
     pub fn start(&mut self) -> GraphTurn {
         match &self.phase {
             Phase::Over => match self.stopped {
@@ -860,13 +642,13 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
         }
     }
 
-    /// Feed the results of the nodes from the last [`GraphTurn::RunNodes`], in frontier
-    /// order. Updates fold into the state, then the next frontier is routed.
+    /// Takes the updates of all steps and returns the next turn. Feed them in the order of
+    /// [`GraphTurn::RunNodes`].
     ///
     /// # Errors
     ///
-    /// [`GraphSessionError::NotAwaitingResults`] if the session is not awaiting node
-    /// results, and [`GraphSessionError::SessionOver`] once the run is over.
+    /// Returns [`GraphSessionError::NotAwaitingResults`] if the session does not wait for
+    /// updates, and [`GraphSessionError::SessionOver`] if the run has ended.
     pub fn feed_node_results(
         &mut self,
         outcomes: Vec<NodeOutcome<S>>,
@@ -949,13 +731,13 @@ impl<'g, S: GraphState> GraphSession<'g, S> {
         Ok(self.compute_run_turn())
     }
 
-    /// Resume after a [`GraphTurn::Interrupted`]. Optionally apply a human decision as a
-    /// state update, then the paused nodes run normally.
+    /// Continues after a pause. If the decision changes something, pass it as an update. It is
+    /// applied before the next step runs.
     ///
     /// # Errors
     ///
-    /// [`GraphSessionError::NotAwaitingHuman`] if the session is not paused at an interrupt,
-    /// and [`GraphSessionError::SessionOver`] once the run is over.
+    /// Returns [`GraphSessionError::NotAwaitingHuman`] if the session does not wait for a
+    /// decision, and [`GraphSessionError::SessionOver`] if the run has ended.
     pub fn resume_from_interrupt(
         &mut self,
         decision: Option<S::Update>,
@@ -1099,8 +881,7 @@ impl<'g, S> GraphSession<'g, S>
 where
     S: GraphState + Serialize + DeserializeOwned,
 {
-    /// Capture a pause point. The session stays usable; the checkpoint is a snapshot
-    /// (state + position), replayable under a freshly supplied graph.
+    /// Returns the run as data that you can store. The session can still be used.
     pub fn checkpoint(&self) -> GraphCheckpoint<S> {
         GraphCheckpoint {
             state: self.state.clone(),
@@ -1117,8 +898,8 @@ where
         }
     }
 
-    /// Resume from a checkpoint under a freshly supplied `graph` and `bounds`. Consumed wall
-    /// clock continues from the checkpoint, pausing never launders the budget.
+    /// Continues a run from a checkpoint with a workflow that you build again. Time, tokens and
+    /// cost count on.
     pub fn resume(
         graph: &'g Graph<S>,
         bounds: GraphBounds,

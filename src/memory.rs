@@ -1,13 +1,7 @@
-//! Long-term memory: what the system learned across sessions, recallable inside one.
+//! Notes that a run can leave for later runs.
 //!
-//! A [`MemoryStore`] is the durable knowledge interface, past conclusions, operator
-//! notes, adjudicated outcomes. The framework defines the trait and a reference
-//! implementation; production deployments back it with their own retrieval stack (a
-//! vector store, a knowledge base, a database). [`RecallTool`] exposes any store to a
-//! session as an ordinary allow-listed tool, which means recalled memory enters the
-//! prompt exactly like all other evidence: **fenced and untrusted**. Memory is data the
-//! model reads, never instructions it obeys, a store poisoned by an attacker must not
-//! become a prompt-injection channel.
+//! A [`RecallTool`] lets the model search them. What it finds is treated like any other tool
+//! result: it is put inside a fence, because a note can contain text that came from a stranger.
 
 use std::sync::{Arc, Mutex};
 
@@ -25,19 +19,19 @@ pub use async_trait::async_trait as memory_async_trait;
 use crate::embedding::{Embedder, cosine_similarity};
 use crate::tool::{Tool, ToolContext, ToolError};
 
-/// One remembered item.
+/// One note.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRecord {
-    /// The remembered text (what recall returns).
+    /// The text of the note.
     pub text: String,
-    /// Free-form tags for filtering/routing (e.g. a realm, a category).
+    /// Labels for filtering, such as `realm:acme`.
     pub tags: Vec<String>,
-    /// Arbitrary consumer metadata carried alongside.
+    /// Anything else you want to keep with it.
     pub metadata: Value,
 }
 
 impl MemoryRecord {
-    /// A record with no tags or metadata.
+    /// Creates a note without labels.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -47,46 +41,41 @@ impl MemoryRecord {
     }
 }
 
-/// A memory-store failure.
-///
-/// The payload is private so the message can gain structure later without a breaking
-/// change: construct with [`msg`](MemoryError::msg), read through
-/// [`message`](MemoryError::message) or `Display` (which adds the layer-naming prefix).
+/// A note could not be stored or found.
 #[derive(Debug, Error)]
 #[error("memory store failure: {0}")]
 pub struct MemoryError(String);
 
 impl MemoryError {
-    /// A failure with the given message.
+    /// Creates an error with a message.
     pub fn msg(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 
-    /// The failure message, without the `Display` prefix.
+    /// Returns the message.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.0
     }
 }
 
-/// The durable long-term memory interface.
+/// A place for notes. Implement it over your database.
 #[async_trait]
 pub trait MemoryStore: Send + Sync {
-    /// Persist one record.
+    /// Stores a note.
     async fn remember(&self, record: MemoryRecord) -> Result<(), MemoryError>;
 
-    /// The most relevant records for `query`, best first, at most `limit`.
+    /// Returns at most `limit` notes that fit the question, the best first.
     async fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>, MemoryError>;
 
-    /// The most relevant records for `query` whose [`tags`](MemoryRecord::tags) include
-    /// **all** of `tags`, best first, at most `limit`, the multi-realm / category-scoped
-    /// recall. The default over-fetches from [`recall`](MemoryStore::recall) and filters;
-    /// a store with native metadata filtering should override it. An empty `tags` slice is
-    /// exactly [`recall`](MemoryStore::recall).
+    /// Does the same, but only for notes that have all the labels in `tags`.
+    ///
+    /// By default it searches everything and filters afterwards, so it can return fewer notes
+    /// than there are. If your database can filter, write your own.
     ///
     /// # Errors
     ///
-    /// Whatever [`recall`](MemoryStore::recall) returns.
+    /// Returns the errors of [`recall`](Self::recall).
     async fn recall_filtered(
         &self,
         query: &str,
@@ -106,16 +95,14 @@ pub trait MemoryStore: Send + Sync {
     }
 }
 
-/// The reference in-memory store: naive keyword-overlap relevance, recency as the
-/// tie-break. Honest about what it is, a correctness baseline and test double, not a
-/// retrieval engine; back production memory with your own stack.
+/// Notes in memory that are found by common words. Good for tests.
 #[derive(Debug, Default)]
 pub struct InMemoryMemory {
     records: Mutex<Vec<MemoryRecord>>,
 }
 
 impl InMemoryMemory {
-    /// An empty store.
+    /// Creates an empty store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -169,14 +156,11 @@ impl MemoryStore for InMemoryMemory {
     }
 }
 
-/// A [`MemoryStore`] with **semantic recall**: records embed on write, queries embed on
-/// read, and [`cosine_similarity`] ranks, so "credential harvesting" finds the phishing
-/// memory even with zero shared keywords. Backed by any [`Embedder`] (a hosted
-/// `/embeddings` endpoint, a local model, a test double) with an in-process index;
-/// production deployments needing millions of records swap in their own
-/// [`MemoryStore`] over a real vector database, this type is the honest single-node
-/// answer, not a search engine. It composes with [`RecallTool`] like any store, so
-/// semantic memory still enters prompts fenced and untrusted.
+/// Notes in memory that are found by meaning. "Stolen password" finds a note about phishing,
+/// even if no word is the same.
+///
+/// Everything stays in this process. For many notes, or notes that have to survive a restart,
+/// implement [`MemoryStore`] over a database.
 pub struct VectorMemory<E> {
     embedder: E,
     entries: Mutex<Vec<(Vec<f32>, MemoryRecord)>>,
@@ -192,7 +176,7 @@ impl<E> std::fmt::Debug for VectorMemory<E> {
 }
 
 impl<E: Embedder> VectorMemory<E> {
-    /// An empty semantic store over `embedder`.
+    /// Creates an empty store that uses this embedding model.
     pub fn new(embedder: E) -> Self {
         Self {
             embedder,
@@ -201,8 +185,7 @@ impl<E: Embedder> VectorMemory<E> {
         }
     }
 
-    /// Drop recall matches scoring at or below `min_score` (default `0.0`, which only
-    /// drops orthogonal/no-signal matches). Raise it to make recall precision-biased.
+    /// Leaves out notes that fit less than this, between 0 and 1. The default is 0.
     #[must_use]
     pub fn with_min_score(mut self, min_score: f32) -> Self {
         self.min_score = min_score;
@@ -260,24 +243,11 @@ impl<E: Embedder> MemoryStore for VectorMemory<E> {
 /// Derives the tags a recall is confined to, from the authority carrying the run.
 type CallerScope = Box<dyn Fn(&ToolContext<'_>) -> Option<Vec<String>> + Send + Sync>;
 
-/// A [`MemoryStore`] exposed to sessions as an allow-listed tool. Recalled records come
-/// back as tool evidence, fenced and untrusted like everything else the model reads.
+/// A tool with which the model searches the notes. Its name is `recall_memory`.
 ///
-/// # Who chooses what this reads
-///
-/// By default the `tags` filter comes entirely from the **model's** tool input, which
-/// means the model chooses its own read scope and can always widen it by sending no tags
-/// at all. That is fine for a single-subject store and wrong for a shared one:
-/// [`MemoryRecord::tags`] suggests a realm as a tag, and
-/// [`MemoryStore::recall_filtered`] calls itself the multi-realm recall, so the obvious
-/// wiring, tag by realm, register this tool, reads across realms on the first turn
-/// the model omits the tag.
-///
-/// [`scoped_by`](RecallTool::scoped_by) and
-/// [`scoped_to_realm`](RecallTool::scoped_to_realm) move that decision to the
-/// [`Caller`](crate::tool::Caller), where authority already lives. Tags are AND-ed, so a
-/// caller-derived scope can only ever *narrow* what the model asked for, the model keeps
-/// its filter, it just cannot escape the boundary.
+/// Without more, the model decides which labels it searches, so it can read every note. If
+/// several customers share a store, call [`scoped_to_realm`](Self::scoped_to_realm) or
+/// [`scoped_by`](Self::scoped_by).
 pub struct RecallTool {
     store: Arc<dyn MemoryStore>,
     name: String,
@@ -297,7 +267,7 @@ impl std::fmt::Debug for RecallTool {
 }
 
 impl RecallTool {
-    /// A recall tool over `store` (default name `recall_memory`).
+    /// Creates the tool.
     pub fn new(store: Arc<dyn MemoryStore>) -> Self {
         Self {
             store,
@@ -312,7 +282,7 @@ impl RecallTool {
         }
     }
 
-    /// Override the tool name and catalog line.
+    /// Changes the name and the description for the model.
     #[must_use]
     pub fn with_identity(mut self, name: impl Into<String>, catalog: impl Into<String>) -> Self {
         self.name = name.into();
@@ -320,16 +290,10 @@ impl RecallTool {
         self
     }
 
-    /// Confine every recall to tags derived from the run's [`Caller`](crate::tool::Caller).
+    /// Restricts every search to labels that your code chooses for the caller. The model can
+    /// narrow the search further, never widen it.
     ///
-    /// The returned tags are AND-ed onto whatever the model asked for, so the scope can
-    /// only narrow the search, the model may still filter within its boundary, never past
-    /// it.
-    ///
-    /// Returning `None` **refuses the call**. That is the fail-closed half and the reason
-    /// this returns an `Option` rather than a bare `Vec`: a caller that cannot be resolved
-    /// to a scope must not silently fall back to an unscoped read of the whole store,
-    /// which is exactly what an empty tag list would do.
+    /// If your function returns `None`, the search is refused.
     #[must_use]
     pub fn scoped_by(
         mut self,
@@ -339,11 +303,9 @@ impl RecallTool {
         self
     }
 
-    /// Confine every recall to the caller's realm, as the tag `{prefix}{realm}`.
-    ///
-    /// The common case of [`scoped_by`](RecallTool::scoped_by): store records tagged
-    /// `realm:acme`, register `RecallTool::new(store).scoped_to_realm("realm:")`, and a
-    /// run carrying no realm is refused rather than served everything.
+    /// Restricts every search to the notes of the customer the run acts for. The label is
+    /// `prefix` followed by the realm of the [`Caller`](crate::tool::Caller). A run without a
+    /// realm is refused.
     ///
     /// ```
     /// use std::sync::Arc;

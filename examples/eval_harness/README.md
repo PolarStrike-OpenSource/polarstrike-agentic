@@ -173,8 +173,8 @@ the reader.
   other part of the crate attached, if you want to see what an `EvalCase` is standing in for.
 - [`live_advanced`](../live_advanced), the `t-104` injection case run against a real model
   instead of a scripted one.
-- [`docs/records-and-eval.md`](../../docs/records-and-eval.md) §"The eval harness", the
-  `EvalCase` / `Judge` / `Gate` vocabulary and the CI wiring.
+- [Test and evaluate](../../docs/operate/evaluation.md), how to build cases that tell
+  you something and when to run them.
 
 ---
 

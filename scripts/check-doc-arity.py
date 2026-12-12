@@ -209,7 +209,9 @@ def check(root="."):
     expected = expected_arities(io.open(os.path.join(root, "api/public-api.txt"),
                                         encoding="utf-8", errors="replace").read())
     docs = [os.path.join(root, "README.md")] + [
-        os.path.join(root, "docs", f) for f in sorted(os.listdir(os.path.join(root, "docs")))
+        os.path.join(folder, f)
+        for folder, _, files in sorted(os.walk(os.path.join(root, "docs")))
+        for f in sorted(files)
         if f.endswith(".md")
     ]
     # Whether a named method EXISTS is not asked here: `every_documented_api_path_exists`
